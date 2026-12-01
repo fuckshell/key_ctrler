@@ -3974,6 +3974,15 @@ function postprocessProviderRetryAt(now, options = {}) {
   }
 }
 
+function pendingSummaryCalendarRead(job) {
+  const recovery = job?.media_result_recovery;
+  return Boolean(recovery?.fix_id === "manifest-summary-reconciliation-v1" &&
+    recovery.calendar_resumed_at && job.result?.pending === true && job.result.calendar === false &&
+    recovery.message_key === job.event?.media_message_key &&
+    recovery.file_sha && recovery.file_sha === job.event?.media_file_sha256 &&
+    job.attempts === recovery.attempts_before);
+}
+
 function selectPostprocessJob(jobs, now, {
   allowRetryImmediately = false, providerRetryAt = postprocessProviderRetryAt(now),
 } = {}) {
@@ -4013,6 +4022,12 @@ function selectPostprocessJob(jobs, now, {
   const fresh = ready.filter((job) => !isIdlePostprocessJob(job))
     .sort((a, b) => Number(Boolean(a.started_at)) - Number(Boolean(b.started_at)) ||
       freshRank(a) - freshRank(b) || (a.started_at ? byCreation(a, b) : -byCreation(a, b)));
+  // A settled image can finish its pending calendar read before a historical
+  // import, while a genuinely recent arrival retains its foreground slot.
+  if (!fresh.some(job => Date.parse(job.created_at) > now - POSTPROCESS_IDLE_RETRY_MS)) {
+    const resumed = ready.find(pendingSummaryCalendarRead);
+    if (resumed) return {job: resumed};
+  }
   if (fresh.length) return { job: fresh[0] };
   // Retries have no reserved slots. Start them only with no ready new work,
   // after a full minute without a new arrival, and keep every backoff intact.
@@ -5017,7 +5032,7 @@ async function processPostprocessJob(job, { apiBurst = false, postprocess = hand
   }
   activePostprocessIds.add(job.id);
   let executionId = "";
-  const idleRetry = isIdlePostprocessJob(job) && !repaired && !recovered;
+  const idleRetry = isIdlePostprocessJob(job) && !repaired && !recovered && !pendingSummaryCalendarRead(job);
   if (repaired) {
     job.repair_execution.pending = false;
     job.repair_execution.attempts = Number(job.repair_execution.attempts || 0) + 1;
