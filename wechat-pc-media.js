@@ -3471,7 +3471,7 @@ function imageNeedsSourceWork(row, demands) {
       Number(row.summary_confidence || 0) >= 0.6 &&
       Array.isArray(row.summary_evidence) && row.summary_evidence.length > 0 &&
       ["gemini", "antigravity-subscription"].includes(row.summary_provider) &&
-      /flash/i.test(row.summary_model || "") && !/pro|argon|auto/i.test(row.summary_model || "") &&
+      /flash|^gemini-4-hydrogen-medium$/i.test(row.summary_model || "") && !/pro|argon|auto/i.test(row.summary_model || "") &&
       !row.vision_last_error && row.vision_state === "done") return false;
   if (row.status === "done" && row.summary && Number(row.summary_confidence || 0) >= 0.78 &&
       !row.vision_last_error && !["retry", "waiting_source", "waiting_media"].includes(row.vision_state)) return false;
@@ -3639,7 +3639,7 @@ function middleSourceMode(row, requested) {
         budget.waiting_source === false && coarse.ok === true &&
         ["document", "table"].includes(coarse.content_type) &&
         coarse.screening_decision === "summary_complete" && coarse.screening_relevance === "irrelevant" &&
-        ["gemini", "antigravity-subscription"].includes(coarse.provider) && /flash/i.test(coarse.model || "") &&
+        ["gemini", "antigravity-subscription"].includes(coarse.provider) && /flash|^gemini-4-hydrogen-medium$/i.test(coarse.model || "") &&
         Array.isArray(coarse.evidence) && coarse.evidence.some(v => typeof v === "string" && v.trim())) return "local";
     return "skip";
   } catch { return "skip"; }
@@ -3651,7 +3651,7 @@ function hasCompletedThumbnailScreen(row) {
     effectiveCapturedTier(row) === "thumbnail" &&
     Array.isArray(row.summary_evidence) && row.summary_evidence.length > 0 &&
     ["gemini", "gemini-api", "antigravity-subscription"].includes(row.summary_provider) &&
-    /flash/i.test(row.summary_model || "");
+    /flash|^gemini-4-hydrogen-medium$/i.test(row.summary_model || "");
 }
 
 async function retryImageSources(cfg, latestByMessage, now, force, onMiddleArrival) {

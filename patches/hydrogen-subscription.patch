@@ -1,0 +1,260 @@
+--- a/wechat-antigravity/inference.py
++++ b/wechat-antigravity/inference.py
+@@ -22,5 +22,5 @@
+ 
+ WORKSPACE = Path.home() / '.openclaw/workspace-wechat'
+-MODEL = 'gemini-3.8-flash-medium'
++MODEL = 'gemini-4-hydrogen-medium'
+ PROVIDER = 'antigravity-subscription'
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+@@ -143,4 +143,6 @@
+     value = value or os.environ.get('WECHAT_AGY_INFERENCE_MODEL', MODEL)
+     # An allowlist prevents auto/Pro/Argon from spending the user's question quota.
++    if value == 'gemini-3.8-flash-medium':
++        return MODEL  # Migrate the previous service environment at the CLI boundary.
+     if value != MODEL:
+         raise InferenceUnavailable('background-model-must-be-flash')
+@@ -270,5 +272,7 @@
+         if helper.quota_block_active(state):
+             raise InferenceUnavailable('subscription-quota-blocked')
+-        if state.get('retry_after', 0) > time.time():
++        if state.get('model') == model and state.get('retry_after', 0) > time.time():
++            if state.get('cooldown_reason') == 'model-discovery-failed':
++                raise InferenceUnavailable('subscription-model-unavailable')
+             if not state.get('blocked') and (state.get('quota') or {}).get('ok') is False:
+                 raise InferenceYield('provider-rate-limit-wait')
+@@ -325,5 +329,5 @@
+                         state.update(cooldown_reason='model-discovery-failed', retry_after=time.time() + 30)
+                         helper.write_json(state_path, state)
+-                        raise InferenceYield('provider-rate-limit-wait')
++                        raise InferenceUnavailable('subscription-model-unavailable')
+                     if helper.runtime_throttled(envelope.get('error', '')):
+                         state.update(blocked=False, retry_after=time.time() + 60, quota_checked_at=0)
+@@ -351,4 +355,6 @@
+                 raise InferenceUnavailable('subscription-timeout') from None
+             except (OSError, ValueError, KeyError, TypeError, InferenceUnavailable) as exc:
++                if str(exc) == 'subscription-model-unavailable':
++                    raise
+                 network = _network_failure(stdout if 'stdout' in locals() else '', stderr if 'stderr' in locals() else '', exc)
+                 recovered = _recover_network('subscription-network-error') if network else False
+--- a/wechat-antigravity/handoff.py
++++ b/wechat-antigravity/handoff.py
+@@ -488,5 +488,5 @@
+         from inference import flash_model
+         try:
+-            flash_model(model)
++            model = flash_model(model)
+         except RuntimeError:
+             return {"ok": False, "started": False, "error": "background-model-must-be-flash"}
+--- a/wechat-calendar/antigravity_screen.py
++++ b/wechat-calendar/antigravity_screen.py
+@@ -59,5 +59,6 @@
+     store.mkdir(parents=True, exist_ok=True, mode=0o700)
+     binary = os.environ.get("WECHAT_AGY_BINARY", str(Path.home() / ".local/bin/agy"))
+-    model = os.environ.get("WECHAT_AGY_SCREEN_MODEL", "gemini-3.8-flash-medium")
++    from inference import flash_model
++    model = flash_model(os.environ.get("WECHAT_AGY_SCREEN_MODEL", "gemini-4-hydrogen-medium"))
+     timeout = int(os.environ.get("WECHAT_AGY_SCREEN_TIMEOUT", "120"))
+     env = helper.cli_environment()  # API credentials removed; reuse CLI OAuth.
+--- a/wechat-media/image_store.py
++++ b/wechat-media/image_store.py
+@@ -267,5 +267,5 @@
+     model = str(record.get("model") or "").lower()
+     return (record.get("provider") in {"antigravity-subscription", "gemini"}
+-            and "flash" in model and not any(x in model for x in ("pro", "argon", "auto")))
++            and ("flash" in model or (model == "gemini-4-hydrogen-medium" and record.get("provider") == "antigravity-subscription")) and not any(x in model for x in ("pro", "argon", "auto")))
+ 
+ 
+@@ -307,4 +307,23 @@
+ 
+ 
++# Only discard an explicit negation plus its enumerated nouns for routing.
++# Keep original evidence in storage and preserve later positive clauses.
++_ABSENT_CUE = r"(?:明确(?:的)?日期时间|日期时间|时间安排|课程表|课表|考试监考|考试|监考阅卷|监考|阅卷|会议|培训通知|通知|日程|待办|排班|值班|安排|时间表|统计表|座位表|表格)"
++_ABSENT_LIST = re.compile(r"(?:未见|未发现|没有|不包含|不含)" + _ABSENT_CUE
++                          + r"(?:(?:、|或|和|及)" + _ABSENT_CUE + r")*")
++
++
++def triage_table_evidence(result):
++    """Build a table-check view without changing the original receipt."""
++    view = dict(result)
++    for key in ("reason", "screening_reason", "evidence"):
++        value = view.get(key)
++        if isinstance(value, str):
++            view[key] = _ABSENT_LIST.sub("", value)
++        elif isinstance(value, list):
++            view[key] = [_ABSENT_LIST.sub("", v) if isinstance(v, str) else v for v in value]
++    return view
++
++
+ def cache_triage_photo(sha: str, path: Path, result: dict) -> bool:
+     """Share one factual, irrelevant Flash read with the media distiller.
+@@ -315,5 +334,5 @@
+     """
+     from vision_pipeline import _is_complex_table_result
+-    if (_is_complex_table_result(result) or result.get("relevance") != "irrelevant"
++    if (_is_complex_table_result(triage_table_evidence(result)) or result.get("relevance") != "irrelevant"
+             or result.get("content_type") == "table" or result.get("table_rows")):
+         return False
+--- a/wechat-calendar/vision_calendar_bridge.py
++++ b/wechat-calendar/vision_calendar_bridge.py
+@@ -95,5 +95,5 @@
+         model = str(coarse_receipt.get("model") or "").lower()
+         if (no_action and not schedule_cue and provider in {"gemini", "gemini-api", "antigravity-subscription"}
+-                and "flash" in model and not any(x in model for x in ("pro", "argon", "auto"))
++                and ("flash" in model or model == "gemini-4-hydrogen-medium") and not any(x in model for x in ("pro", "argon", "auto"))
+                 and isinstance(coarse_receipt.get("evidence"), list)
+                 and coarse_receipt.get("evidence")):
+@@ -113,5 +113,5 @@
+     # Cache identity alone does not prove which model inspected the pixels.
+     if (cached.get("provider") not in {"antigravity-subscription", "gemini"}
+-            or "flash" not in str(cached.get("model") or "").lower()):
++            or ("flash" not in str(cached.get("model") or "").lower() and str(cached.get("model") or "").lower() != "gemini-4-hydrogen-medium")):
+         cached = {}
+     cached_type = str(cached.get("content_type") or "").lower()
+@@ -221,4 +221,7 @@
+                 result["relevance"] = "irrelevant"
+                 result["reason"] = "work-photo-without-calendar-cues"
++        if coarse_only and result["relevance"] in {"relevant", "uncertain"}:
++            from image_retry import record_triage_source_wait
++            record_triage_source_wait(sha, result)
+         return result
+     except InferenceYield:
+@@ -557,5 +560,5 @@
+         and str(row.get("status") or "") in {"done", "pending"}
+         and row.get("summary_provider") in {"gemini", "gemini-api", "antigravity-subscription"}
+-        and "flash" in str(row.get("summary_model") or "").lower()
++        and ("flash" in str(row.get("summary_model") or "").lower() or str(row.get("summary_model") or "").lower() == "gemini-4-hydrogen-medium")
+         and not any(name in str(row.get("summary_model") or "").lower()
+                     for name in ("pro", "argon", "auto"))
+@@ -674,5 +677,5 @@
+         if (row.get("summary_content_type") == "photo"
+                 and row.get("summary_provider") in {"gemini", "gemini-api", "antigravity-subscription"}
+-                and "flash" in str(row.get("summary_model") or "").lower()
++                and ("flash" in str(row.get("summary_model") or "").lower() or str(row.get("summary_model") or "").lower() == "gemini-4-hydrogen-medium")
+                 and (float(row.get("summary_confidence") or 0) >= 0.78 or explicit_photo_completion)
+                 and not re.search(
+--- a/wechat-media/scoped_table_consensus.py
++++ b/wechat-media/scoped_table_consensus.py
+@@ -353,5 +353,5 @@
+         if (record.get('source_sha256') != source_sha
+                 or record.get('provider') not in {'gemini','gemini-api','antigravity-subscription'}
+-                or 'flash' not in str(record.get('model','')).lower()):
++                or ('flash' not in str(record.get('model','')).lower() and record.get('model') != 'gemini-4-hydrogen-medium')):
+             raise ValueError('receipt-source-or-provider-mismatch')
+     if records[0]['prompt_sha256'] == records[1]['prompt_sha256']:
+--- a/wechat-media/image_retry.py
++++ b/wechat-media/image_retry.py
+@@ -105,4 +105,18 @@
+ 
+ 
++def _provider_recovery(sha, data):
++    # Explicit per-source recovery after migration. A third reservation remains
++    # durable even after a crash; only a proven pre-inference yield can refund it.
++    import os
++    return bool(sha and os.environ.get("WECHAT_HYDROGEN_RECOVERY_SHA") == sha
++                and data.get("last_error") == "flash-http-503"
++                and len(data.get("attempts") or []) == 2
++                and not data.get("coarse_screening"))
++
++
++def provider_recovery_ready(sha):
++    return _provider_recovery(sha, _read(STATE / "image-inference-budget" / (_key(sha) + ".json")))
++
++
+ def reserve_summary(sha, *, important=False, now=None):
+     now = time.time() if now is None else now
+@@ -116,5 +130,5 @@
+         retry = float(data.get("next_retry_at") or 0)
+         limit = 2
+-        if len(times) >= limit:
++        if len(times) >= limit and not _provider_recovery(sha, data):
+             return {"ok": False, "error": "image-inference-repair-required", "repair_required": True}
+         if _waiting_for_middle(data):
+@@ -137,6 +151,7 @@
+         _write(path, data)
+         return {"ok": True, "reservation_token": token, "previous_retry_at": retry,
+-                "retry_rejected_table_read": (len(times) == limit
+-                                              and data.get("last_error") == "table-row-mapping-incomplete")}
++                "retry_rejected_table_read": len(times) == limit and data.get("last_error") in {
++                    "table-row-mapping-incomplete", "table-ocr-block-invalid",
++                }}
+ 
+ 
+@@ -207,4 +222,26 @@
+ 
+ 
++def record_triage_source_wait(sha, result):
++    """Share a verified thumbnail's calendar read with the source worker."""
++    from image_store import is_flash_record
++    if (result.get("relevance") not in {"relevant", "uncertain"}
++            or not is_flash_record(result) or not result.get("reason")
++            or not isinstance(result.get("evidence"), list)
++            or not any(isinstance(e, str) and e.strip() for e in result["evidence"])):
++        return False
++    with _budget(sha) as (path, data):
++        if data.get("coarse_screening"):
++            return False
++        data["coarse_screening"] = {
++            **result, "ok": True, "screening_decision": "needs_detail",
++            "screening_relevance": result["relevance"], "source_sha256": sha,
++            "producer_stage": "calendar-image-triage",
++        }
++        data["before_source_wait_error"] = data.get("last_error")
++        data.update(waiting_source=True, last_error="image-tier-not-ready")
++        _write(path, data)
++    return True
++
++
+ def summary_wait(sha, *, important=False, now=None):
+     """Inspect without consuming a model attempt."""
+@@ -216,5 +253,5 @@
+     retry = float(data.get("next_retry_at") or 0)
+     limit = 2
+-    if len(times) >= limit:
++    if len(times) >= limit and not _provider_recovery(sha, data):
+         return {"repair_required": True, "error": "image-inference-repair-required"}
+     if _waiting_for_middle(data):
+--- a/wechat-media/distill_media.py
++++ b/wechat-media/distill_media.py
+@@ -1579,10 +1579,16 @@
+             # keep the previous attempt budget and route exhaustion to repair.
+             r.update(status="pending", vision_state="retry", vision_next_retry_at=None, historical_backlog=True)
++        from image_retry import provider_recovery_ready
++        provider_recovery = bool(item_id and r.get("file_sha") and
++            r.get("vision_last_error") == "vision-image:jpg:flash-http-503:retry-limit-2" and
++            provider_recovery_ready(r["file_sha"]))
+         if ((r.get("completion_validation_failure") or {}).get("automatic_replay_blocked")
+-                or (r.get("vision_state") == "repair_required" and not source_upgrade_recovery)
+-                or (int(r.get("vision_attempts") or 0) >= FORMAT_RETRY_LIMIT and not source_upgrade_recovery)):
++                or (r.get("vision_state") == "repair_required" and not (source_upgrade_recovery or provider_recovery))
++                or (int(r.get("vision_attempts") or 0) >= FORMAT_RETRY_LIMIT and not (source_upgrade_recovery or provider_recovery))):
+             r.update(status="pending", vision_state="repair_required", vision_next_retry_at=None)
+             remember_repair_candidate(r)
+             continue
++        if provider_recovery:
++            r["provider_recovery_model"] = "gemini-4-hydrogen-medium"
+         if source_upgrade_recovery:
+             r["source_upgrade_started_at"] = datetime.now().isoformat()
+@@ -1674,4 +1680,5 @@
+         handled += 1
+         before_attempt = dict(row)
++        source_upgrade_recovery = _source_upgrade_recovery_ready(row)
+         row["vision_state"] = "processing"
+         file_path = resolve_file(row)
+--- a/wechat-media/test_provider_provenance.py
++++ b/wechat-media/test_provider_provenance.py
+@@ -18,5 +18,5 @@
+     def test_paid_fallback_retains_actual_provider_without_trusting_model_fields(self):
+         value = {'summary': 'visible paper', 'provider': 'invented', 'model': 'invented'}
+-        with patch.object(inference, 'infer', side_effect=RuntimeError('quota')), \
++        with patch.object(inference, 'infer', side_effect=inference.InferenceUnavailable('subscription-quota-blocked')), \
+                 patch.object(media_api_burst, 'enabled', return_value=False), \
+                 patch.object(media_api_burst, 'call', return_value=(value, 'gemini', 'gemini-3.8-flash')) as paid:
+@@ -36,5 +36,5 @@
+ 
+     def test_plain_answer_fallback_keeps_string_contract_and_actual_route(self):
+-        with patch.object(inference, 'infer', side_effect=RuntimeError('quota')), \
++        with patch.object(inference, 'infer', side_effect=inference.InferenceUnavailable('subscription-quota-blocked')), \
+                 patch.object(media_api_burst, 'enabled', return_value=False), \
+                 patch.object(media_api_burst, 'call', return_value=({'answer': 'title'}, 'gemini', 'gemini-3.8-flash')):

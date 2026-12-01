@@ -3366,11 +3366,13 @@ function resolveExcludedMemory(job) {
 }
 
 function resolveMemoryNoop(job) {
-  if (!memoryRepairPending(job)) return false;
+  const repaired = memoryRepairPending(job);
+  if (!repaired && !(job?.status === "succeeded" && job.event &&
+      job.memory_status === "queued" && !job.memory_repair && !job.memory_attempts)) return false;
   const result = memoryNoopResult(job.event);
   if (!result) return false;
   const now = new Date().toISOString();
-  Object.assign(job.memory_repair, {pending: false, attempts: 1, started_at: now,
+  if (repaired) Object.assign(job.memory_repair, {pending: false, attempts: 1, started_at: now,
     finished_at: now, outcome: "succeeded", error: null});
   job.memory_status = "succeeded";
   job.memory_error = null;
@@ -3471,6 +3473,7 @@ function recoverStaleRunningPostprocessJobs(now = Date.now()) {
 function normalizeSuccessfulPostprocess(job, finished = new Date().toISOString()) {
   if (!job) return job;
   job.status = "succeeded";
+  if (job.memory_status === "queued" && !job.memory_repair) resolveMemoryNoop(job);
   job.last_error = null;
   job.retry_exhausted = false;
   delete job.failure_detail;
@@ -4183,7 +4186,8 @@ function loadPostprocessJobs() {
     }
     const committedProfiles = readJsonFile(path.join(WORKSPACE_WECHAT, "memory/people/profiles.json"));
     for (const job of postprocessJobs.values()) {
-      if (resolveExcludedMemory(job) || (committedProfiles && resolveCommittedMemory(job, committedProfiles))) changed = true;
+      if (resolveExcludedMemory(job) || (committedProfiles && resolveCommittedMemory(job, committedProfiles)) ||
+          (job.memory_status === "queued" && !job.memory_repair && resolveMemoryNoop(job))) changed = true;
     }
     const memoryManifest = readJsonFile(path.join(WORKSPACE_WECHAT, "state/memory-repair-grants.json"));
     if (memoryManifest?.fix_id === MEMORY_FIX_ID &&
@@ -4710,7 +4714,7 @@ function postprocessHasCompletedManifestEvidence(job) {
   const completedSummary = record.screening_decision === "summary_complete" &&
     String(record.summary || "").trim() && summaryEvidence &&
     ["gemini", "gemini-api", "antigravity-subscription"].includes(provider) &&
-    /flash/.test(model);
+    /flash|^gemini-4-hydrogen-medium$/.test(model);
   return hasNativeSource || Boolean(completedSummary);
 }
 
@@ -4893,6 +4897,28 @@ function refreshStaleMiddlePaths() {
 function reconcileCompletedManifestEvidence(now = new Date().toISOString()) {
   let completed = 0;
   for (const job of postprocessJobs.values()) {
+    // Early Hydrogen summaries could close calendar triage before its relevance
+    // was known. Restore only that untouched, pending, exact-source decision.
+    const saved = job?.media_result_recovery;
+    if (job?.status === 'succeeded' && !saved?.calendar_resumed_at &&
+        saved?.fix_id === 'manifest-summary-reconciliation-v1' &&
+        job.result?.vision_calendar?.result?.model === 'gemini-4-hydrogen-medium' &&
+        job.result?.vision_calendar?.result?.reason === 'summary_complete' &&
+        saved.original_result?.pending === true && saved.original_result.calendar === false &&
+        saved.previous_status === 'queued' && saved.message_key === job.event?.media_message_key &&
+        saved.file_sha && job.attempts === saved.attempts_before) {
+      const e = job.event;
+      const row = lookupMediaRecord(e.talker || '', normalizeTs(e.ts), e.content || e.text || '[图片]', e);
+      if (row?.file_sha === saved.file_sha && ['uncertain', 'relevant'].includes(row.screening_relevance)) {
+        saved.calendar_resumed_at = now;
+        job.status = 'queued';
+        job.result = saved.original_result;
+        job.next_attempt_at_ms = 0;
+        job.updated_at = now;
+        delete job.completed_at;
+        completed++;
+      }
+    }
     if (!job || !['retry', 'queued'].includes(job.status) ||
         job.result?.calendar !== false || !postprocessHasCompletedManifestEvidence(job)) continue;
     const event = job.event || {};
@@ -4905,12 +4931,12 @@ function reconcileCompletedManifestEvidence(now = new Date().toISOString()) {
     const provider = String(record?.summary_provider || record?.provider || '').toLowerCase();
     const model = String(record?.summary_model || record?.model || '').toLowerCase();
     if (!record || record.status !== 'done' || record.vision_last_error ||
-        record.screening_decision !== 'summary_complete' ||
+        record.screening_decision !== 'summary_complete' || record.screening_relevance !== 'irrelevant' ||
         !String(record.summary || '').trim() ||
         !Array.isArray(record.summary_evidence) ||
         !record.summary_evidence.some(item => String(item || '').trim()) ||
         !['gemini', 'gemini-api', 'antigravity-subscription'].includes(provider) ||
-        !/flash/.test(model)) continue;
+        !/flash|^gemini-4-hydrogen-medium$/.test(model)) continue;
     const previous = job.result;
     const finished = now;
     job.media_result_recovery = {
@@ -5335,18 +5361,46 @@ async function drainPostprocessPool({ concurrency, select, processJob, stopped, 
   }
 }
 
+function selectBurstWork(jobs, primary, primarySinceMemory, now, providerRetryAt) {
+  // Keep immediate arrivals first. Serve one overdue profile between batches
+  // in the same single slot, including when all primary work is delayed.
+  const overdue = now - POSTPROCESS_IDLE_RETRY_MS;
+  if (!primary || (primarySinceMemory >= 2 && Date.parse(primary.created_at) <= overdue)) {
+    const job = jobs.find(entry =>
+      (entry.memory_status === "queued" || memoryRepairPending(entry)) &&
+      entry.status !== "queued" && entry.status !== "running" &&
+      memoryJobRetryAt(entry, providerRetryAt) <= now &&
+      (!primary || Date.parse(entry.created_at) <= overdue));
+    if (job) return {job, memory: true};
+  }
+  return primary ? {job: primary, memory: false} : undefined;
+}
+
 async function runPostprocessApiBurst() {
   if (postprocessBurstRunning || postprocessWorkerRunning) return;
   postprocessBurstRunning = true;
   console.log("[wechat-ingest] api-burst start backlog=" + postprocessBacklogCount() +
-    " concurrency=" + POSTPROCESS_API_BURST_CONCURRENCY + " model=gemini-3.8-flash");
+    " concurrency=" + POSTPROCESS_API_BURST_CONCURRENCY);
+  let primarySinceMemory = 0;
   try {
     await drainPostprocessPool({
       concurrency: POSTPROCESS_API_BURST_CONCURRENCY,
-      select: () => selectPostprocessJob([...postprocessJobs.values()], Date.now(), {
-        allowRetryImmediately: true,
-      }),
-      processJob: (job) => processPostprocessJob(job, { apiBurst: true }),
+      select: () => {
+        const jobs = [...postprocessJobs.values()];
+        const now = Date.now();
+        const primary = selectPostprocessJob(jobs, now, {allowRetryImmediately: true}).job;
+        const lane = selectBurstWork(jobs, primary, primarySinceMemory, now, memoryProviderRetryAt(now));
+        return {job: lane};
+      },
+      processJob: async ({job, memory}) => {
+        if (memory) {
+          primarySinceMemory = 0;
+          await processMemoryJob(job, {admitted: true});
+        } else {
+          primarySinceMemory++;
+          await processPostprocessJob(job, {apiBurst: true});
+        }
+      },
       stopped: () => fs.existsSync(POSTPROCESS_DRAIN_FILE),
     });
   } finally {
@@ -5863,6 +5917,7 @@ module.exports = {
   postprocessLaneForReadyCount,
   postprocessApiBurstPlan,
   shouldUsePostprocessApiBurst,
+  selectBurstWork,
   ollamaAvailable,
   loadContextWindow,
   isEphemeralExamChatter,

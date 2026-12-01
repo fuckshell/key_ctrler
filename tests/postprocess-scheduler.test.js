@@ -285,3 +285,17 @@ test('read-only yield before a first attempt keeps its backoff and precedes idle
     assert.equal(selectPostprocessJob([{...yielded, ...change}, live], now + 10).job, undefined);
   }
 });
+
+test('burst shares its serial slot with overdue memory while preferring fresh messages', () => {
+  const {selectBurstWork} = require('../wechat-ingest');
+  const old = job('old', now - 300000);
+  const fresh = job('fresh', now);
+  const memory = {...old, id: 'memory', status: 'succeeded', memory_status: 'queued'};
+  const pick = (primary, count, provider = 0) =>
+    selectBurstWork([memory], primary, count, now, provider);
+  assert.deepEqual(pick(fresh, 2), {job: fresh, memory: false});
+  assert.deepEqual(pick(old, 1), {job: old, memory: false});
+  assert.deepEqual(pick(old, 2), {job: memory, memory: true});
+  assert.deepEqual(pick(undefined, 0), {job: memory, memory: true});
+  assert.equal(pick(undefined, 2, now + 1000), undefined);
+});

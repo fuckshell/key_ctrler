@@ -17,7 +17,7 @@ function needsNativeMiddle(row, {requested = false, coarse = {}, spam = false} =
     Array.isArray(coarse.evidence) && coarse.evidence.length > 0;
   return coarse.ok === true && coarse.screening_decision === 'needs_detail' &&
     (['relevant', 'uncertain'].includes(coarse.screening_relevance) || legacyUncertain) &&
-    /flash/i.test(coarse.model || '') && !/pro|argon|auto/i.test(coarse.model || '') &&
+    /flash|^gemini-4-hydrogen-medium$/i.test(coarse.model || '') && !/pro|argon|auto/i.test(coarse.model || '') &&
     ['gemini', 'antigravity-subscription'].includes(coarse.provider);
 }
 
