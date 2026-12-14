@@ -71,6 +71,13 @@ function repairPending(job) {
   // proof fields as a current grant; it must never renew itself.
   // A Codex self-repair receipt is diagnostic evidence only.  It must never
   // reopen an exhausted message and execute the original postprocess again.
+  if (['source-table-read-v1','verified-plain-read-v1'].includes(grant.fix_id)) {
+    const proof = grant.proof;
+    return proof?.ok === true && proof.fix_id === grant.fix_id && proof.job_id === job.id &&
+      (grant.fix_id === 'source-table-read-v1' ? ['table-consensus-failed'] : ['schedule-row-mapping-incomplete','schedule-region-detection-failed']).includes(grant.previous_error) &&
+      proof.file_sha === job.event?.media_file_sha256 && proof.message_key === job.event?.media_message_key &&
+      Boolean(proof.read_receipt) && proof.original_result?.vision_calendar?.result?.reason === grant.previous_error;
+  }
   if (!['completed-flash-ocr-v1', 'verified-middle-upgrade-v1', 'verified-provider-retry-v1', 'verified-middle-dispatch-v2', 'terminal-resolution-v1', 'verified-screen-fallback-v1', 'verified-merged-header-v1', 'verified-flash-cache-v1', 'verified-readonly-calendar-v1', 'verified-json-schema-preflight-v1', 'terminal-resolution-v2', 'codex-root-cause-repair-v2', 'codex-receipt-authorized-replay-v1', 'verified-source-ocr-v1', 'verified-provider-recovery-v1', 'verified-filehelper-media-recovery-v1', 'verified-filehelper-media-retry-v2'].includes(grant.fix_id)) return false;
   const proof = grant.proof;
   return Boolean(proof?.ok === true && proof.job_id === job.id &&
@@ -79,6 +86,23 @@ function repairPending(job) {
 }
 
 function grantRepair(job, request, proof, now = new Date().toISOString()) {
+
+  if (['source-table-read-v1','verified-plain-read-v1'].includes(request.fix_id)) {
+    if (!['queued','retry'].includes(job.status) || job.repair_execution || job.recovery_execution ||
+        !(request.fix_id === 'source-table-read-v1' ? ['table-consensus-failed'] : ['schedule-row-mapping-incomplete','schedule-region-detection-failed']).includes(job.last_error) ||
+        request.expected_error !== job.last_error || request.expected_attempts !== job.attempts ||
+        proof?.ok !== true || proof.job_id !== job.id || proof.fix_id !== request.fix_id ||
+        proof.file_sha !== job.event?.media_file_sha256 || proof.message_key !== job.event?.media_message_key ||
+        !proof.read_receipt || JSON.stringify(proof.original_result) !== JSON.stringify(job.result))
+      throw new Error('plain-read-replay-not-verified');
+    job.repair_execution = {fix_id:request.fix_id, granted_at:now, pending:true,
+      attempts:0, attempts_before:job.attempts, media_waits_before:Number(job.media_waits || 0),
+      previous_error:job.last_error, previous_exhausted:Boolean(job.retry_exhausted), proof};
+    job.status = 'queued';
+    job.updated_at = now;
+    job.next_attempt_at_ms = 0;
+    return job;
+  }
 
   if (request.fix_id === 'codex-receipt-authorized-replay-v1') {
     const crypto = require('node:crypto');

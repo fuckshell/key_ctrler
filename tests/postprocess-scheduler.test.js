@@ -299,3 +299,35 @@ test('burst shares its serial slot with overdue memory while preferring fresh me
   assert.deepEqual(pick(undefined, 0), {job: memory, memory: true});
   assert.equal(pick(undefined, 2, now + 1000), undefined);
 });
+
+test('two stalled burst jobs retain their claims while later arrivals finish', async () => {
+  const queue = [1, 2];
+  const completed = [];
+  const started = [];
+  const release = [];
+  let stopped = false;
+  const pool = drainPostprocessPool({concurrency: 1, maxInFlight: 3, slowMs: 30, pollMs: 5,
+    stopped: () => stopped, select: () => ({job: queue.shift()}),
+    processJob: async id => {
+      started.push(id);
+      if (id <= 2) await new Promise(resolve => { release[id] = resolve; });
+      completed.push(id);
+    }});
+  try {
+    assert.deepEqual(started, [1]);
+    const waitFor = async predicate => {
+      const until = Date.now() + 2000;
+      while (!predicate() && Date.now() < until) await new Promise(r => setTimeout(r, 5));
+      assert.ok(predicate());
+    };
+    await waitFor(() => started.includes(2));
+    queue.push(3, 4);
+    await waitFor(() => completed.includes(4));
+    assert.deepEqual(completed, [3, 4]);
+  } finally {
+    stopped = true;
+    release.filter(Boolean).forEach(resolve => resolve());
+    await pool;
+  }
+  assert.deepEqual(completed.sort(), [1, 2, 3, 4]);
+});

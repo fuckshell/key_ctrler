@@ -56,6 +56,24 @@ async function requestNativeMiddle(row, {stateDir, request, now = Date.now()}) {
       state = {identity, attempts: 0};
     }
     if (JSON.stringify(state.identity) !== JSON.stringify(identity)) return {error: 'native-receipt-identity-conflict'};
+    const knownRejection = receipt => receipt?.submitted === false && (
+      (receipt.ret === -507 && receipt.retmsg === 'native_receipt_capacity; not_submitted') ||
+      (receipt.ret === 429 && receipt.retmsg === 'native_middle_worker_busy; not_submitted') ||
+      (receipt.ret === -503 && ['account_service_not_ready; not_submitted',
+        'native_scheduler_not_ready; not_submitted'].includes(receipt.retmsg)));
+    // Credit only a validated, explicitly unsubmitted attempt, once per attempt.
+    // Legacy capacity credits already granted remain part of the audit.
+    const credited = Number(state.capacity_rejections || 0) + Number(state.preflight_rejections || 0);
+    if (knownRejection(state.receipt) && state.outcome_unknown === false &&
+        !state.submitted && Number(state.attempts) > credited &&
+        state.rejection_accounted_attempt !== state.attempts &&
+        !(state.capacity_rejection_accounted && state.receipt.ret === -507)) {
+      state.preflight_rejections = (Number(state.preflight_rejections) || 0) + 1;
+      state.rejection_accounted_attempt = state.attempts;
+      state.terminal = false;
+      state.next_check_at = 0;
+      save(file, state);
+    }
     if (state.submitted || state.terminal || now < Number(state.next_check_at || 0)) return state;
     const valid = r => r?.method === 'exact_native_middle_v1' && r.native_instance &&
       r.server_id === identity.server_id && Number(r.local_id) === identity.id;
@@ -73,8 +91,12 @@ async function requestNativeMiddle(row, {stateDir, request, now = Date.now()}) {
     if (!absent) {
       state.receipt = receipt;
       state.submitted = receipt.submitted === true && receipt.identity_verified === true;
-      state.terminal = !state.submitted && receipt.ret !== 202 && !/not_submitted/.test(receipt.retmsg || '');
-      state.next_check_at = now + 60000;
+      const capacityBusy = receipt.ret === -507 && receipt.submitted === false &&
+        receipt.retmsg === 'native_receipt_capacity; not_submitted';
+      state.terminal = !state.submitted && !capacityBusy && receipt.ret !== 202 && !/not_submitted/.test(receipt.retmsg || '');
+      state.capacity_checks = capacityBusy ? Math.min(5, (Number(state.capacity_checks) || 0) + 1) : 0;
+      state.next_check_at = now + (capacityBusy ? Math.min(600000, 30000 * 2 ** (state.capacity_checks - 1)) : 60000);
+      if (capacityBusy) state.error = 'native-receipt-capacity-retry';
       state.native_instance = state.native_instance || receipt.native_instance;
       save(file, state); return state;
     }
@@ -84,7 +106,7 @@ async function requestNativeMiddle(row, {stateDir, request, now = Date.now()}) {
       state.error = 'native-instance-changed-outcome-unknown';
       state.next_check_at = now + 60000; save(file, state); return state;
     }
-    if (Number(state.attempts) >= 2) {
+    if (Number(state.attempts) - Number(state.capacity_rejections || 0) - Number(state.preflight_rejections || 0) >= 2) {
       state.error = 'native-submit-limit-2'; state.terminal = true;
       save(file, state); return state;
     }
@@ -101,6 +123,13 @@ async function requestNativeMiddle(row, {stateDir, request, now = Date.now()}) {
     }
     if (!valid(result)) {
       state.error = 'exact-native-submit-receipt-invalid'; save(file, state); return state;
+    }
+    if (knownRejection(result)) {
+      state.preflight_rejections = (Number(state.preflight_rejections) || 0) + 1;
+      state.rejection_accounted_attempt = state.attempts;
+      state.error = 'native-preflight-retry';
+    } else {
+      delete state.error;
     }
     state.receipt = result;
     state.submitted = result.submitted === true && result.identity_verified === true;

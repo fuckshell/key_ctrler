@@ -1,5 +1,13 @@
 # 当前微信 / Phone AI 维护入口
 
+本次更新包含消息去重、附件状态恢复、队列调度和仪表盘依赖。用 Node.js 22 在 Linux 下运行以下离线测试。
+
+```sh
+node --test tests/postprocess-scheduler.test.js tests/postprocess-restart-budget.test.js tests/media-source-failure.test.js
+```
+
+仪表盘的知识库上传依赖部署环境中的 Python 导入脚本和 PATH 中的 OpenClaw。可选的 `wechat-send-file.js` 由部署者提供，缺少时文件投递接口返回 HTTP 503。账号、设备配置和运行状态由部署者保存在本地。手机端、日历与飞书适配器见 [Phone AI 项目](https://github.com/fuckshell/rayneo-phone-agent)。
+
 微信与 Phone AI 的现行流程、模型路由、状态和自修复验收请先读 [WECHAT_PIPELINE.md](WECHAT_PIPELINE.md)（持续更新，含流程图和2026-11-11实际验收）。
 [WECHAT_PC.md](WECHAT_PC.md) 是微信部署索引。以下是原 KCTRL 安卓按键模块说明，与当前微信模型/调度策略无关。
 

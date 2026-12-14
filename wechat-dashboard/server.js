@@ -37,7 +37,8 @@ const {
   ingestUploadedFile,
   listUploads,
 } = require("./knowledge-upload");
-const { deliverFile: deliverAgentFile } = require("../wechat-send-file");
+const fileAdapter = path.join(__dirname, "..", "wechat-send-file.js");
+const deliverAgentFile = fs.existsSync(fileAdapter) ? require(fileAdapter).deliverFile : null;
 
 const WORKSPACE =
   process.env.WECHAT_WORKSPACE ||
@@ -207,6 +208,16 @@ function mediaBusinessStatus(row) {
   // attempts as retry until the matching postprocess job reconciles it.
   if (row?.attachment_failure_class === "attachment_unresolved") {
     const attempts = Number(row?.attachment_retry_attempts || 0);
+    const reason = String(row?.attachment_failure_reason || "");
+    // Missing local media is an evidence gap, not executable retry work.
+    // Resolver transport failures get a bounded chance to recover, then leave
+    // the live counter until a new source receipt appears.
+    if (["file_not_found", "video-cache-not-found", "attachment-path-unresolved"].includes(reason)) {
+      return null;
+    }
+    if (reason.startsWith("resolver-exception:") && attempts >= 2) {
+      return null;
+    }
     if (row?.attachment_failure_reason === "source-resolution-not-started" && attempts === 0) {
       return "new";
     }
@@ -2268,6 +2279,9 @@ async function handleApi(req, res, pathname) {
   }
 
   if (pathname === "/api/chat/deliver-file" && req.method === "POST") {
+    if (typeof deliverAgentFile !== "function") {
+      return json(res, 503, { error: "File delivery adapter is not configured" });
+    }
     const raw = await collectBody(req);
     let body = {};
     try {

@@ -763,7 +763,7 @@ async function queueCalendarVisionUpdate(event, chatName, role = "对方", conte
     verified_ocr_recovery: event.postprocess_verified_ocr || null,
   });
   const calendarEnv = pythonSubprocessEnv({
-    WECHAT_POSTPROCESS_IDLE_RETRY: event.postprocess_idle_retry ? "1" : "0",
+    WECHAT_POSTPROCESS_IDLE_RETRY: event.postprocess_idle_retry && !(event.media_recovered === true && event.media_status === "ready" && event.media_path) ? "1" : "0",
     WECHAT_POSTPROCESS_API_BURST: "1",
     WECHAT_MEDIA_API_BURST: "1",
     WECHAT_HOOK_BASE_URL: HOOK_BASE_URL,
@@ -903,7 +903,7 @@ async function queueCalendarUpdate(event, chatName, text, role = "对方", conte
       : null,
   });
   const calendarEnv = pythonSubprocessEnv({
-    WECHAT_POSTPROCESS_IDLE_RETRY: event.postprocess_idle_retry ? "1" : "0",
+    WECHAT_POSTPROCESS_IDLE_RETRY: event.postprocess_idle_retry && !(event.media_recovered === true && event.media_status === "ready" && event.media_path) ? "1" : "0",
     WECHAT_POSTPROCESS_API_BURST: "1",
     WECHAT_MEDIA_API_BURST: "1",
     WECHAT_HOOK_BASE_URL: HOOK_BASE_URL,
@@ -911,6 +911,7 @@ async function queueCalendarUpdate(event, chatName, text, role = "对方", conte
     WECHAT_CALENDAR_THINK: process.env.WECHAT_CALENDAR_THINK || "true",
     WECHAT_CALENDAR_WORK_LLM: process.env.WECHAT_CALENDAR_WORK_LLM || "1",
     WECHAT_CALENDAR_CANCEL_LLM: process.env.WECHAT_CALENDAR_CANCEL_LLM || "1",
+    WECHAT_CALENDAR_USE_QUOTA_PREFLIGHT: "1",
     WECHAT_CALENDAR_OLLAMA_TIMEOUT: process.env.WECHAT_CALENDAR_OLLAMA_TIMEOUT || "180",
     WECHAT_CALENDAR_NUM_PREDICT: process.env.WECHAT_CALENDAR_NUM_PREDICT || "8192",
   });
@@ -1836,14 +1837,24 @@ function runVisionQuery(filePath, question, opts = {}) {
   return runVisionQueryDetailed(filePath, question, opts)?.answer || "";
 }
 
+let mediaDistillChild = null;
+
 function triggerMediaDistill(talker, nickname = "") {
   if (!fs.existsSync(DISTILL_SCRIPT)) return;
   const policy = resolveTalkerPolicy(talker, nickname);
   if (policy.media?.distill === false) return;
+  if (mediaDistillChild && mediaDistillChild.exitCode == null && !mediaDistillChild.killed) return;
   const child = spawn("python3", [DISTILL_SCRIPT, "--once", "--limit", "3"], {
     detached: true,
     stdio: "ignore",
     env: pythonSubprocessEnv(),
+  });
+  mediaDistillChild = child;
+  child.once("close", () => {
+    if (mediaDistillChild === child) mediaDistillChild = null;
+  });
+  child.once("error", () => {
+    if (mediaDistillChild === child) mediaDistillChild = null;
   });
   child.unref();
 }
@@ -3423,6 +3434,14 @@ const CODEX_REPAIR_MAX_AGE_MS = Number(
 );
 let activePostprocessJob = null;
 let activePostprocessCancelRequested = false;
+// Coalesce writes of the large durable queue so synchronous JSON serialization
+// cannot starve the HTTP event loop during a backlog.
+let postprocessWriteTimer = null;
+let postprocessWriteQueued = false;
+let postprocessLastWriteAt = 0;
+const POSTPROCESS_WRITE_COALESCE_MS = Math.max(100, Number(
+  process.env.WECHAT_POSTPROCESS_WRITE_COALESCE_MS || 500,
+));
 // A durable job may be selected by a scheduler tick while an earlier provider
 // call is still in flight. Keep an explicit in-process claim in addition to
 // the persisted running state; this closes the small synchronous gap before
@@ -3983,6 +4002,13 @@ function pendingSummaryCalendarRead(job) {
     job.attempts === recovery.attempts_before);
 }
 
+function overdueOrdinaryRetry(job, now) {
+  const due = Number(job.next_attempt_at_ms);
+  return job.status === "queued" && job.attempts > 0 && due > 0 &&
+    due <= now - 15 * 60000 && !job.retry_exhausted &&
+    !repairOrRecoveryPending(job) && !postprocessWaitingForMiddle(job);
+}
+
 function selectPostprocessJob(jobs, now, {
   allowRetryImmediately = false, providerRetryAt = postprocessProviderRetryAt(now),
 } = {}) {
@@ -4008,9 +4034,17 @@ function selectPostprocessJob(jobs, now, {
   // Give it a worker turn ahead of the quiet-period retry gate so continuous
   // new arrivals cannot starve a repair the user explicitly requested.
   const authorizedRepairs = ready.filter((job) =>
-    job.repair_execution?.fix_id === "codex-receipt-authorized-replay-v1" &&
+    ["codex-receipt-authorized-replay-v1", "verified-plain-read-v1", "source-table-read-v1"].includes(job.repair_execution?.fix_id) &&
     repairPending(job)).sort(byCreation);
   if (authorizedRepairs.length) return {job: authorizedRepairs[0]};
+  // In the single burst lane, reserve at most one turn every five minutes
+  // for a retry already fifteen minutes past its scheduled time.
+  if (allowRetryImmediately && !jobs.some(job => job.attempts > 1 &&
+      Date.parse(job.started_at) > now - 5 * 60000)) {
+    const overdue = ready.filter(job => overdueOrdinaryRetry(job, now))
+      .sort((a, b) => a.next_attempt_at_ms - b.next_attempt_at_ms);
+    if (overdue.length) return {job: overdue[0]};
+  }
   // Direct conversations must not wait behind bulk group attachments.
   // This only ranks first attempts: every retry stays in the idle lane.
   const freshRank = (job) => {
@@ -4027,6 +4061,44 @@ function selectPostprocessJob(jobs, now, {
   if (!fresh.some(job => Date.parse(job.created_at) > now - POSTPROCESS_IDLE_RETRY_MS)) {
     const resumed = ready.find(pendingSummaryCalendarRead);
     if (resumed) return {job: resumed};
+  }
+  // A recovered image with a local ready file is actionable work. Keep it
+  // ahead of bulk historical group attachments, which otherwise can keep a
+  // previously served image retry visible indefinitely. Recent/direct work
+  // still wins through the live check below.
+  const readyImageRecoveries = ready.filter((job) => {
+    const event = job.event || {};
+    const reason = job.result?.vision_calendar?.result?.reason || job.last_error;
+    const pendingYield = reason === "temporary-new-messages-pending" &&
+      job.result?.pending === true && job.result?.calendar === false;
+    return Number(job.attempts || 0) > 0 &&
+      event.media_recovered === true && event.media_path &&
+      event.media_status === "ready" &&
+      (reason === "image-tier-not-ready" || pendingYield) &&
+      !job.retry_exhausted;
+  }).sort(byCreation);
+  const blockingFresh = fresh.some((job) => freshRank(job) < 2);
+  if (!blockingFresh && readyImageRecoveries.length) {
+    return {job: readyImageRecoveries[0]};
+  }
+  if (fresh.length && allowRetryImmediately) {
+    // Preserve direct messages and live arrivals. Alternate old group text
+    // and media by their most recent actual start, including across restarts.
+    const live = fresh.find(job => freshRank(job) < 2 ||
+      Date.parse(job.created_at) > now - POSTPROCESS_IDLE_RETRY_MS);
+    if (live) return {job: live};
+    const lastStart = [0, 0, 0, 0];
+    const oldest = new Map();
+    for (const job of jobs) {
+      const rank = freshRank(job);
+      lastStart[rank] = Math.max(lastStart[rank], Date.parse(job.started_at) || 0);
+    }
+    for (const job of fresh) {
+      const rank = freshRank(job);
+      if (!oldest.has(rank) || byCreation(job, oldest.get(rank)) < 0) oldest.set(rank, job);
+    }
+    return {job: [...oldest.values()].sort((a, b) =>
+      lastStart[freshRank(a)] - lastStart[freshRank(b)] || byCreation(a, b))[0]};
   }
   if (fresh.length) return { job: fresh[0] };
   // Retries have no reserved slots. Start them only with no ready new work,
@@ -4078,13 +4150,31 @@ function postprocessJobKey(event) {
   return crypto.createHash("sha256").update(material).digest("hex").slice(0, 24);
 }
 
-function writePostprocessJobs() {
+function flushPostprocessJobs() {
   const dir = path.dirname(POSTPROCESS_JOB_FILE);
   fs.mkdirSync(dir, { recursive: true });
   const body = JSON.stringify({ version: 1, jobs: [...postprocessJobs.values()] }, null, 2);
   const temp = `${POSTPROCESS_JOB_FILE}.tmp-${process.pid}`;
   fs.writeFileSync(temp, body, "utf8");
   fs.renameSync(temp, POSTPROCESS_JOB_FILE);
+  postprocessLastWriteAt = Date.now();
+  postprocessWriteQueued = false;
+}
+
+function writePostprocessJobs() {
+  postprocessWriteQueued = true;
+  const elapsed = Date.now() - postprocessLastWriteAt;
+  if (postprocessWriteTimer || elapsed < POSTPROCESS_WRITE_COALESCE_MS) {
+    if (!postprocessWriteTimer) {
+      postprocessWriteTimer = setTimeout(() => {
+        postprocessWriteTimer = null;
+        if (postprocessWriteQueued) flushPostprocessJobs();
+      }, Math.max(1, POSTPROCESS_WRITE_COALESCE_MS - elapsed));
+      postprocessWriteTimer.unref?.();
+    }
+    return;
+  }
+  flushPostprocessJobs();
 }
 
 function loadPostprocessJobs() {
@@ -4251,7 +4341,8 @@ function loadPostprocessJobs() {
         } catch { /* Missing or changed evidence never authorizes an execution. */ }
       }
     }
-    if (changed) writePostprocessJobs();
+    // Persist restart decisions before any recovery worker reads the queue.
+    if (changed) flushPostprocessJobs();
     for (const job of historicalRepairCandidates) {
       try {
         triggerPostprocessSelfRepair(job, "historical-terminal-retry",
@@ -4263,7 +4354,7 @@ function loadPostprocessJobs() {
       }
     }
     if (historicalRepairCandidates.length) {
-      writePostprocessJobs();
+      flushPostprocessJobs();
       schedulePostprocessWorker();
     }
   } catch (err) {
@@ -4574,6 +4665,23 @@ function enqueuePostprocess(event) {
           String(event.media_message_key);
     });
     if (prior) return { job: prior, duplicate: true };
+  }
+  // Bridge reconnects can resend the same native message with refreshed
+  // content or media metadata. Reuse the durable job by native identity before
+  // hashing mutable fields, so reconnects cannot create a second retry lane.
+  const nativeTalker = String(event.talker || "");
+  const nativeLocalId = Number(event.media_local_id ?? event.local_id ?? 0);
+  const nativeServerId = String(event.media_server_id ?? event.server_id ?? event.msg_svr_id ?? "");
+  const nativeTs = normalizeTs(event.media_create_time ?? event.create_time ?? event.ts ?? 0);
+  if (nativeTalker && nativeLocalId > 0 && nativeServerId && nativeTs) {
+    const prior = [...postprocessJobs.values()].find((candidate) => {
+      const previous = candidate.event || {};
+      return String(previous.talker || "") === nativeTalker &&
+        Number(previous.media_local_id ?? previous.local_id ?? 0) === nativeLocalId &&
+        String(previous.media_server_id ?? previous.server_id ?? previous.msg_svr_id ?? "") === nativeServerId &&
+        normalizeTs(previous.media_create_time ?? previous.create_time ?? previous.ts ?? 0) === nativeTs;
+    });
+    if (prior) return {job: prior, duplicate: true};
   }
   const now = new Date().toISOString();
   const job = {
@@ -5032,7 +5140,7 @@ async function processPostprocessJob(job, { apiBurst = false, postprocess = hand
   }
   activePostprocessIds.add(job.id);
   let executionId = "";
-  const idleRetry = isIdlePostprocessJob(job) && !repaired && !recovered && !pendingSummaryCalendarRead(job);
+  const idleRetry = !(apiBurst && overdueOrdinaryRetry(job, Date.now())) && isIdlePostprocessJob(job) && !repaired && !recovered && !pendingSummaryCalendarRead(job);
   if (repaired) {
     job.repair_execution.pending = false;
     job.repair_execution.attempts = Number(job.repair_execution.attempts || 0) + 1;
@@ -5345,26 +5453,29 @@ async function processMemoryJob(job, {
 
 // Keep capacity at the pool level. A temporarily empty selection must not
 // permanently retire a lane while other lanes continue draining the backlog.
-async function drainPostprocessPool({ concurrency, select, processJob, stopped, pollMs = 1000 }) {
-  const active = new Set();
+async function drainPostprocessPool({ concurrency, select, processJob, stopped, pollMs = 1000,
+  maxInFlight = concurrency, slowMs = Infinity }) {
+  const active = new Map();
+  const hasCapacity = () => {
+    if (active.size >= maxInFlight) return false;
+    const now = Date.now();
+    const recent = [...active.values()].filter(entry => now - entry.started < slowMs);
+    return recent.length < concurrency;
+  };
   try {
     for (;;) {
-      while (!stopped() && active.size < concurrency) {
-        const { job } = select();
+      while (!stopped() && hasCapacity()) {
+        const {job} = select([...active.values()].map(entry => entry.job));
         if (!job) break;
-        let task;
-        // processJob claims the job synchronously before the next selection.
-        task = processJob(job).finally(() => active.delete(task));
-        active.add(task);
+        const task = processJob(job).finally(() => active.delete(task));
+        active.set(task, {job, started: Date.now()});
       }
       if (!active.size) return;
       let timer;
       try {
-        // Poll only when capacity is spare, so arrivals can use it even when
-        // the remaining in-flight call is slow. Always clear the losing timer.
-        const waits = [...active];
-        if (!stopped() && active.size < concurrency) {
-          waits.push(new Promise((resolve) => { timer = setTimeout(resolve, pollMs); }));
+        const waits = [...active.keys()];
+        if (!stopped() && active.size < maxInFlight) {
+          waits.push(new Promise(resolve => { timer = setTimeout(resolve, pollMs); }));
         }
         await Promise.race(waits);
       } finally {
@@ -5372,7 +5483,7 @@ async function drainPostprocessPool({ concurrency, select, processJob, stopped, 
       }
     }
   } finally {
-    await Promise.allSettled([...active]);
+    await Promise.allSettled([...active.keys()]);
   }
 }
 
@@ -5400,11 +5511,21 @@ async function runPostprocessApiBurst() {
   try {
     await drainPostprocessPool({
       concurrency: POSTPROCESS_API_BURST_CONCURRENCY,
-      select: () => {
+      maxInFlight: 3,
+      slowMs: 180000,
+      select: (active) => {
         const jobs = [...postprocessJobs.values()];
         const now = Date.now();
-        const primary = selectPostprocessJob(jobs, now, {allowRetryImmediately: true}).job;
-        const lane = selectBurstWork(jobs, primary, primarySinceMemory, now, memoryProviderRetryAt(now));
+        const talkers = new Set(active.map(lane => lane.job.event?.talker).filter(Boolean));
+        const claimed = new Set(active.map(lane => lane.job.id));
+        // Keep running rows for the recovery concurrency check, but exclude
+        // queued work that could race an outstanding conversation update.
+        const eligible = jobs.filter(job => job.status === "running" ||
+          (!claimed.has(job.id) && !talkers.has(job.event?.talker)));
+        const primary = selectPostprocessJob(eligible, now, {allowRetryImmediately: true}).job;
+        const lane = active.some(lane => lane.memory)
+          ? primary && {job: primary, memory: false}
+          : selectBurstWork(eligible, primary, primarySinceMemory, now, memoryProviderRetryAt(now));
         return {job: lane};
       },
       processJob: async ({job, memory}) => {
@@ -5765,7 +5886,7 @@ async function handleRequest(req, res) {
         path.join(WORKSPACE_WECHAT, "skills/wechat-media/validate_repaired_ocr.py")
       ], {input: JSON.stringify({job, fix_id:input.fix_id}), encoding: "utf8", timeout: 10000,
           maxBuffer: 65536, env: process.env}));
-      if (job.status === "queued") {
+      if (job.status === "queued" && input.fix_id !== "verified-plain-read-v1") {
         if (input.fix_id !== "verified-middle-upgrade-v1") throw new Error("repair-job-not-terminal");
         refreshQueuedMedia(job, proof);
       } else grantRepair(job, input, proof);
