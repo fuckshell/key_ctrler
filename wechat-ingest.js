@@ -4716,8 +4716,12 @@ function readyPostprocessCount(now = Date.now()) {
 // records remain counted until they actually succeed; repair executions do not
 // create a second hidden queue.
 function postprocessBacklogCount() {
+  // Terminal retry records remain visible for reconciliation, but they are not
+  // executable backlog. Counting them here repeatedly opened and closed the
+  // API burst lane after all work had already become retry_exhausted.
   return [...postprocessJobs.values()].filter((job) =>
-    job.status === "queued" || job.status === "retry"
+    (job.status === "queued" || job.status === "retry") &&
+    (!job.retry_exhausted || repairPending(job) || recoveryPending(job))
   ).length;
 }
 
