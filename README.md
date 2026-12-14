@@ -1,6 +1,12 @@
 # 当前微信 / Phone AI 维护入口
 
-本次更新包含消息去重、附件状态恢复、队列调度和仪表盘依赖。用 Node.js 22 在 Linux 下运行以下离线测试。
+微信工作台支持桌面和手机浏览器。聊天页在当前标签页暂存草稿和最近对话，刷新后按任务编号查询进度。日历页分别列出可重试和已停止的任务，历史记录不会单独触发重试。
+
+按 [.env.example](.env.example) 为对应服务设置环境变量。消息接入和网页服务都需要 OPENCLAW_GATEWAY_TOKEN，网页还需要单独设置 WECHAT_DASHBOARD_PASSWORD。将凭据保存在私有服务配置中。可用 XWECHAT_FILE_ROOTS 指定本机文件目录，用 WECHAT_OWNER_LABEL 和 WECHAT_AT_ME_NAMES 设置称呼及别名。
+
+[integrations](integrations) 收录外部 OpenClaw 技能的增量补丁和离线测试。日历补丁适用于已关闭本地初筛的 wechat-calendar 目录，媒体补丁在含 skills 的工作区根目录应用。先在相应目录运行 git apply --check 再应用。测试放在对应技能目录下运行。若媒体脚本内容与补丁基线不同，需核对凭证校验器和调度器绑定的脚本摘要，不能直接放宽重试授权。
+
+用 Node.js 22 在 Linux 下运行以下离线测试。
 
 ```sh
 node --test tests/postprocess-scheduler.test.js tests/postprocess-restart-budget.test.js tests/media-source-failure.test.js
@@ -8,7 +14,7 @@ node --test tests/postprocess-scheduler.test.js tests/postprocess-restart-budget
 
 仪表盘的知识库上传依赖部署环境中的 Python 导入脚本和 PATH 中的 OpenClaw。可选的 `wechat-send-file.js` 由部署者提供，缺少时文件投递接口返回 HTTP 503。账号、设备配置和运行状态由部署者保存在本地。手机端、日历与飞书适配器见 [Phone AI 项目](https://github.com/fuckshell/rayneo-phone-agent)。
 
-微信与 Phone AI 的现行流程、模型路由、状态和自修复验收请先读 [WECHAT_PIPELINE.md](WECHAT_PIPELINE.md)（持续更新，含流程图和2026-11-11实际验收）。
+微信与 Phone AI 的现行流程、模型路由、状态和自修复验收请先读 [WECHAT_PIPELINE.md](WECHAT_PIPELINE.md)。
 [WECHAT_PC.md](WECHAT_PC.md) 是微信部署索引。以下是原 KCTRL 安卓按键模块说明，与当前微信模型/调度策略无关。
 
 ---

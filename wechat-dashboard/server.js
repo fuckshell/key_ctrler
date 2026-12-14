@@ -39,10 +39,20 @@ const {
 } = require("./knowledge-upload");
 const fileAdapter = path.join(__dirname, "..", "wechat-send-file.js");
 const deliverAgentFile = fs.existsSync(fileAdapter) ? require(fileAdapter).deliverFile : null;
+const {
+  POSTPROCESS_MAX_ATTEMPTS,
+  isPostprocessReady,
+  canRunPostprocess,
+} = require("../postprocess-repair");
+const {
+  memoryRepairPending,
+  memoryLifetimeAttempts,
+} = require("../memory-repair");
+
 
 const WORKSPACE =
   process.env.WECHAT_WORKSPACE ||
-  path.join(process.env.HOME || "/home/su", ".openclaw/workspace-wechat");
+  path.join(os.homedir(), ".openclaw/workspace-wechat");
 
 const INGEST_UPLOAD_SCRIPT = path.join(WORKSPACE, "skills/wechat-knowledge/ingest_upload.py");
 const KNOWLEDGE_SEARCH_SCRIPT = path.join(WORKSPACE, "skills/wechat-knowledge/search.py");
@@ -55,8 +65,7 @@ const PEOPLE_MEMORY_SCRIPT = path.join(__dirname, "../scripts/wechat-people-memo
 const PEOPLE_PROFILE_STORE = path.join(WORKSPACE, "memory/people/profiles.json");
 const MEDIA_MANIFEST_PATH = path.join(WORKSPACE, "media/manifest.jsonl");
 const POSTPROCESS_JOB_FILE = path.join(WORKSPACE, "state/wechat-postprocess-jobs.json");
-const XWECHAT_FILE_ROOTS = (process.env.XWECHAT_FILE_ROOTS ||
-  "/mnt/c/Users/ZEYU HE/OneDrive/文档/xwechat_files")
+const XWECHAT_FILE_ROOTS = (process.env.XWECHAT_FILE_ROOTS || "")
   .split(path.delimiter)
   .map((value) => value.trim())
   .filter(Boolean);
@@ -71,10 +80,9 @@ const SYNC_MAX_AGE_MS = Number(process.env.DASHBOARD_NAME_SYNC_MS || String(3600
 const LISTEN_HOST = process.env.DASHBOARD_HOST || "0.0.0.0";
 const LISTEN_PORT = Number(process.env.DASHBOARD_PORT || "18800");
 const GATEWAY = process.env.OPENCLAW_GATEWAY || "http://127.0.0.1:18789";
-const GATEWAY_TOKEN =
-  process.env.OPENCLAW_GATEWAY_TOKEN || "f8d1aadd0ea26bce62fbc3562fd3a10f7a4442526c2973db";
+const GATEWAY_TOKEN = process.env.OPENCLAW_GATEWAY_TOKEN?.trim();
 const DASHBOARD_PASSWORD =
-  process.env.WECHAT_DASHBOARD_PASSWORD || process.env.WECHAT_INGEST_TOKEN || GATEWAY_TOKEN;
+  process.env.WECHAT_DASHBOARD_PASSWORD;
 const AGENT_MODEL = process.env.WECHAT_AGENT_MODEL || "openclaw/wechat-twin";
 const REMOTE_AGENT_MODEL =
   process.env.WECHAT_REMOTE_AGENT_MODEL || "openclaw/wechat-remote";
@@ -275,14 +283,21 @@ function queueIdentityKeys(row) {
   return keys;
 }
 
-function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()) {
+function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs(), now = Date.now()) {
   const counts = { new: 0, retry: 0, success: 0 };
+  const retryKinds = { actionable: 0, terminal: 0, tableMapping: 0 };
   const claimedMedia = new Map();
   let runningPostprocess = null;
   let runnable = 0;
+  const incrementRetryKind = (kind, job) => {
+    retryKinds[kind] += 1;
+    if (kind === "terminal" && String(job?.last_error || "") === "table-row-mapping-incomplete") {
+      retryKinds.tableMapping += 1;
+    }
+  };
   for (const job of postprocessJobs) {
     if (!isMediaPostprocessJob(job)) continue;
-    const shared = { state: null };
+    const shared = { state: null, retryKind: null, lastError: null };
     for (const key of queueIdentityKeys(job)) {
       if (!claimedMedia.has(key)) claimedMedia.set(key, []);
       claimedMedia.get(key).push(shared);
@@ -292,46 +307,49 @@ function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()
       String(job.last_error || "") === "screening-unavailable" &&
       String(job.event?.media_status || "") === "unsupported_kind";
     if (unsupportedMediaOutcome) continue;
-    const attempts = Number(job.attempts || 0);
-    const memoryStatus = String(job.memory_status || "");
-    const memoryAttempts = Number(job.memory_attempts || 0);
-    const memoryPending = memoryStatus && memoryStatus !== "succeeded";
-    const memoryRetry = memoryPending && (Boolean(job.memory_error) ||
-      !["queued", "running"].includes(memoryStatus) ||
-      memoryAttempts > (memoryStatus === "running" ? 1 : 0));
     if (isAwaitingEvidence(job)) continue;
-    // Completion of the calendar phase does not complete people-memory.
-    // Count the message once, retaining exhausted/deferred work as retry.
-    if (status === "succeeded" && memoryPending) {
+    const memoryStatus = String(job.memory_status || "");
+    const memoryPending = status === "succeeded" && memoryStatus && memoryStatus !== "succeeded";
+    // Attempts are charged when a worker starts. Its last attempt remains
+    // active until it returns. A future retry time only delays dispatch.
+    const memoryRunning = memoryPending && memoryStatus === "running";
+    const memoryRepair = memoryPending && memoryRepairPending(job);
+    const memoryEligible = memoryRunning || memoryRepair ||
+      (memoryPending && memoryStatus === "queued" && memoryLifetimeAttempts(job) < POSTPROCESS_MAX_ATTEMPTS);
+    shared.lastError = String(job.last_error || "");
+    const postprocessRetry = status === "retry" || job.repair_previous_status === "retry" ||
+      job.retry_exhausted === true || (Number(job.attempts || 0) > 0 && status === "queued");
+    // Completion of calendar processing does not complete people memory.
+    if (memoryPending) {
+      const memoryRetry = memoryRepair || Boolean(job.memory_error) ||
+        !["queued", "running"].includes(memoryStatus) ||
+        Number(job.memory_attempts || 0) > (memoryStatus === "running" ? 1 : 0);
       shared.state = memoryRetry ? "retry" : "new";
-      counts[shared.state] += 1;
+      if (shared.state === "retry") {
+        shared.retryKind = memoryEligible ? "actionable" : "terminal";
+        counts.retry += 1;
+        retryKinds[shared.retryKind] += 1;
+      } else {
+        counts.new += 1;
+      }
     } else if (status === "succeeded") {
       shared.state = "success";
       counts.success += 1;
-    } else if (status === "retry" || job.repair_previous_status === "retry" || job.retry_exhausted || attempts > 0 && status === "queued") {
+    } else if (postprocessRetry) {
       shared.state = "retry";
+      const actionable = canRunPostprocess(job);
+      shared.retryKind = actionable ? "actionable" : "terminal";
       counts.retry += 1;
+      incrementRetryKind(shared.retryKind, job);
     } else if (status === "queued" || status === "running") {
       shared.state = "new";
       counts.new += 1;
     }
-    // A terminal retry remains counted above, but it is not claimable by the
-    // scheduler. Keep this separate so the UI cannot call it “waiting”.
-    if (status === "running") {
+    if (status === "running" || memoryRunning) {
       runningPostprocess = job;
       runnable += 1;
-    } else if ((status === "queued" || status === "retry") &&
-        job.repair_execution?.pending === true &&
-        !job.repair_execution?.started_at && Number(job.repair_execution?.attempts || 0) === 0) {
-      // A verified repair is one executable task, even though its original
-      // attempt budget is exhausted. It is still counted under retry.
-      runnable += 1;
-    } else if (status === "queued" && !job.retry_exhausted &&
-        attempts < 2 && Number(job.media_waits || 0) < 2) {
-      runnable += 1;
-    } else if (!["queued", "running"].includes(status) &&
-        (memoryStatus === "running" || memoryStatus === "queued" && memoryAttempts < 2)) {
-      if (memoryStatus === "running") runningPostprocess = job;
+    } else if (isPostprocessReady(job, now) ||
+        (memoryEligible && Number(job.memory_next_attempt_at_ms || 0) <= now)) {
       runnable += 1;
     }
   }
@@ -340,26 +358,25 @@ function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()
     const businessStatus = mediaBusinessStatus(row);
     const matched = [...new Set([...rowKeys].flatMap(key => claimedMedia.get(key) || []))];
     if (matched.length) {
-      // Awaiting owner evidence is a terminal business outcome for the
-      // automatic worker. Its manifest row can still be pending because the
-      // original media source was unavailable, but that audit state must not
-      // reintroduce a retry after the matching postprocess job was skipped
-      // above by isAwaitingEvidence().
       if (matched.every(value => value.state === null)) continue;
-      // Calendar/memory completion cannot certify unread media. Merge the
-      // real message phases by retry > new > success, counting it once.
       const priority = {success: 0, new: 1, retry: 2};
       const current = matched.reduce((best, value) =>
         (priority[value.state] ?? -1) > (priority[best.state] ?? -1) ? value : best);
-      // A completed postprocess job is authoritative for historical rows
-      // whose source audit later records an exhausted lookup.
-      if (businessStatus === "retry" && current.state === "success") {
-        continue;
-      }
+      if (businessStatus === "retry" && current.state === "success") continue;
       if ((priority[businessStatus] ?? -1) > (priority[current.state] ?? -1)) {
-        if (current.state) counts[current.state] -= 1;
+        if (current.state) {
+          counts[current.state] -= 1;
+          if (current.state === "retry" && current.retryKind) {
+            retryKinds[current.retryKind] -= 1;
+            if (current.retryKind === "terminal" &&
+                String(current.lastError || "") === "table-row-mapping-incomplete") retryKinds.tableMapping -= 1;
+          }
+        }
         counts[businessStatus] += 1;
         current.state = businessStatus;
+        current.retryKind = businessStatus === "retry" ? "terminal" : null;
+        current.lastError = String(row.vision_last_error || row.last_error || "");
+        if (businessStatus === "retry") incrementRetryKind("terminal", {last_error: current.lastError});
       }
       continue;
     }
@@ -367,19 +384,21 @@ function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()
       counts.new += 1;
       if (ACTIONABLE_MEDIA_STATUSES.has(String(row.status || ""))) runnable += 1;
     }
-    // Exhausted manifest retries without a matching postprocess job are
-    // historical audit records, not executable queue work.
-    if (businessStatus === "retry" && !matched.length) continue;
   }
-  return {
+  const result = {
     newBacklog: counts.new,
     retryBacklog: counts.retry,
     successCount: counts.success,
     runningPostprocess,
     runnableBacklog: runnable,
   };
+  Object.defineProperties(result, {
+    retryActionable: { value: retryKinds.actionable, enumerable: false },
+    retryTerminal: { value: retryKinds.terminal, enumerable: false },
+    retryTableMapping: { value: retryKinds.tableMapping, enumerable: false },
+  });
+  return result;
 }
-
 function mediaQueueStatus() {
   const counts = {};
   const errors = {};
@@ -437,6 +456,9 @@ function mediaQueueStatus() {
   const canonical = canonicalQueueCounts(rows);
   const { newBacklog, retryBacklog } = canonical;
   const runnableBacklog = Number(canonical.runnableBacklog || 0);
+  const retryActionable = Number(canonical.retryActionable || 0);
+  const retryTerminal = Number(canonical.retryTerminal || 0);
+  const retryTableMapping = Number(canonical.retryTableMapping || 0);
   const businessCounts = {
     new: canonical.newBacklog,
     retry: canonical.retryBacklog,
@@ -449,8 +471,8 @@ function mediaQueueStatus() {
       ? { state: "running", label: "识别中 · worker " + activeWorker.pid + " · " + activeWorker.state }
       : (runnableBacklog > 0
         ? { state: "waiting", label: "等待处理 · " + runnableBacklog + " 条" }
-        : (newBacklog + retryBacklog > 0
-          ? { state: "blocked", label: "重试待修复 · " + retryBacklog + " 条" }
+        : (retryActionable > 0
+          ? { state: "waiting", label: "等待下次重试 · " + retryActionable + " 条" }
           : { state: "idle", label: "空闲" }));
   let bridge = false;
   try {
@@ -474,6 +496,9 @@ function mediaQueueStatus() {
     backlog: newBacklog + retryBacklog,
     new_backlog: newBacklog,
     retry_backlog: retryBacklog,
+    retry_actionable: retryActionable,
+    retry_terminal: retryTerminal,
+    retry_table_mapping: retryTableMapping,
     cpu_percent: cpuPercent,
     cpu_scope: "wsl",
     gpu_percent: gpuPercent,
@@ -690,7 +715,8 @@ function runPythonJsonAsync(scriptPath, args, timeoutMs = 25000) {
     let settled = false;
     let stdout = "";
     let stderr = "";
-    const child = spawn("python3", [scriptPath, ...args], {
+    const python = process.env.WECHAT_PYTHON || (process.platform === "win32" ? "python" : "python3");
+    const child = spawn(python, [scriptPath, ...args], {
       cwd: WORKSPACE,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
@@ -2236,6 +2262,7 @@ async function handleApi(req, res, pathname) {
       .map((job) => ({
         request_id: job.id,
         status: job.status,
+        question: ["queued", "running"].includes(job.status) ? job.latestQuestion : undefined,
         created_at: job.created_at,
         updated_at: job.updated_at,
         result: job.status === "succeeded" ? job.result : undefined,
@@ -2331,16 +2358,14 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
+  if (!GATEWAY_TOKEN || !DASHBOARD_PASSWORD?.trim()) {
+    throw new Error("Configure OPENCLAW_GATEWAY_TOKEN and WECHAT_DASHBOARD_PASSWORD before starting.");
+  }
   loadChatJobs();
   server.listen(LISTEN_PORT, LISTEN_HOST, () => {
     console.log(
       `[wechat-dashboard] http://${LISTEN_HOST}:${LISTEN_PORT}  gateway=${GATEWAY}  model=${AGENT_MODEL}`,
     );
-    if (!process.env.WECHAT_DASHBOARD_PASSWORD) {
-      console.warn(
-        "[wechat-dashboard] Set WECHAT_DASHBOARD_PASSWORD for production; using gateway token fallback.",
-      );
-    }
     runChatJobWorker().catch((err) => console.error("[wechat-dashboard] chat worker:", err.message));
   });
 }

@@ -1,0 +1,60 @@
+--- a/skills/wechat-media/scoped_table_consensus.py
++++ b/skills/wechat-media/scoped_table_consensus.py
+@@ -362,9 +362,57 @@
+     return first if left['header_depth'] == 2 else second
+
+
++def _time_header_pair(first, second):
++    """Compare known typography only within matching date/session/time matrices."""
++    from copy import deepcopy
++    pair = []
++    for value in (first, second):
++        if not all(isinstance(b, dict) and isinstance(b.get('rows'), list)
++                   and isinstance(b.get('text'), str) for b in blocks(value)):
++            return first, second
++        tables = [block for block in blocks(value) if block['rows']]
++        if (len(tables) != 1 or tables[0].get('header_depth') != 1
++                or not all(isinstance(row, list) for row in tables[0]['rows'])
++                or tables[0]['rows'][0][:3] != ['时间', '', '']):
++            return first, second
++        pair.append(tables[0]['rows'])
++    if (len(pair[0]) != len(pair[1]) or any(len(a) != len(b) for a, b in zip(*pair))):
++        return first, second
++
++    # A literal backslash-n is a line break only when the other read shows
++    # a real line break at exactly that position in the same cell.
++    left, right = deepcopy((first, second))
++    rows = [next(b['rows'] for b in blocks(v) if b['rows']) for v in (left, right)]
++    for a, b in zip(*rows):
++        for i, (x, y) in enumerate(zip(a, b)):
++            if not isinstance(x, str) or not isinstance(y, str):
++                return first, second
++            if '\\n' in x and x.replace('\\n', '\n') == y:
++                a[i] = y
++            elif '\\n' in y and y.replace('\\n', '\n') == x:
++                b[i] = x
++
++    # Do not strip spaces between digits, around clocks or inside labels.
++    # Keep the original first transcription, adjusting only the comparison
++    # copy of the review when the unit/date formatting is equivalent.
++    def unit_spacing(text):
++        return re.sub(r'(?<=日) +(?=周)|(?<=[0-9]) +(?=[分月日])|(?<=月) +(?=[0-9])', '', text)
++
++    for a, b in zip(*rows):
++        for i, (x, y) in enumerate(zip(a, b)):
++            if (i == 0 or i >= 3) and unit_spacing(x) == unit_spacing(y):
++                b[i] = x
++    for a, b in zip(blocks(left), blocks(right)):
++        if (not a['rows'] and not b['rows']
++                and unit_spacing(a['text']) == unit_spacing(b['text'])):
++            b['text'] = a['text']
++    return left, right
++
++
+ def _full_table_consensus(first, second):
+     from vision_pipeline import _rectangular_table_rows, _table_blocks_answer
+
++    first, second = _time_header_pair(first, second)
+     answer = _table_blocks_answer(first)
+     _table_blocks_answer(second)
+     layout = _full_table_layout(first)

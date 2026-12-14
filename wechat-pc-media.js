@@ -11,7 +11,7 @@ const { resolveTalkerPolicy, displayNameForTalker, displayNameForSender } = requ
 
 const WORKSPACE_WECHAT =
   process.env.WECHAT_WORKSPACE ||
-  path.join(process.env.HOME || "/home/su", ".openclaw/workspace-wechat");
+  path.join(process.env.HOME || require("node:os").homedir(), ".openclaw/workspace-wechat");
 const MEDIA_INBOX = path.join(WORKSPACE_WECHAT, "media", "inbox");
 const MANIFEST_PATH = path.join(WORKSPACE_WECHAT, "media", "manifest.jsonl");
 const POSTPROCESS_JOBS_PATH = path.join(WORKSPACE_WECHAT, "state", "wechat-postprocess-jobs.json");
@@ -1080,7 +1080,7 @@ async function registerCdnPending(cfg, params, dstWsl, meta = {}) {
   if (cfg?.cdn_pending_registration === false) {
     return { ret: 0, retmsg: "cdn_pending_registration_disabled" };
   }
-  // Windows Hook cannot write /home/su. Use the exact-fileid inbox already
+  // Windows Hook cannot write the Linux home directory. Use the exact-fileid inbox already
   // watched by recovery, rather than sending an empty Windows savePath.
   const captureWsl = wslToWin(dstWsl) ? dstWsl : hookAutoInboxPath(params.fileid);
   if (!captureWsl) return { ret: -2, retmsg: "missing exact image capture path" };

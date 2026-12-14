@@ -72,6 +72,7 @@ function triggerMemoryReindex() {
     {
       detached: true,
       stdio: "ignore",
+      env: { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter) },
     },
   );
   child.once("error", (err) => console.error("Knowledge indexing unavailable", err.code));

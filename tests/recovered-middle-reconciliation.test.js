@@ -4,9 +4,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const {after, test} = require("node:test");
+const {setTimeout: delay} = require("node:timers/promises");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "recovered-middle-reconcile-"));
 process.env.WECHAT_WORKSPACE = root;
+process.env.WECHAT_POSTPROCESS_WRITE_COALESCE_MS = "100";
 process.env.WECHAT_POSTPROCESS_JOB_FILE = path.join(root, "state/jobs.json");
 process.env.WECHAT_CODEX_REPAIR_DIR = path.join(root, "repair");
 fs.mkdirSync(path.join(root, "state"), {recursive: true});
@@ -31,9 +33,29 @@ function writeJobs(jobs) {
   loadPostprocessJobs();
 }
 
+// The worker coalesces queue writes. A successful change can still leave
+// the old snapshot on disk until the next flush. Wait for this job only.
+async function persistedChange(id, update) {
+  const readJob = () => JSON.parse(fs.readFileSync(process.env.WECHAT_POSTPROCESS_JOB_FILE, "utf8"))
+    .jobs.find(job => job.id === id);
+  const before = readJob();
+  assert.ok(before, id);
+  assert.deepEqual(update(), {changed: 1});
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    const saved = readJob();
+    assert.ok(saved, id);
+    if (JSON.stringify(saved) !== JSON.stringify(before)) return saved;
+    if (Date.now() >= deadline) assert.fail("Queue update did not persist for " + id);
+    await delay(20);
+  }
+}
+
 function imageJob(id, key, error, sourceSha, localId) {
   return {
     id, status: "queued", attempts: 1, last_error: error,
+    // Historical repair dispatch is outside this offline reconciliation test.
+    self_repair: {request_backfill_attempted_at: "2026-11-18T23:59:00.000Z"},
     event: {
       media_kind: "image", talker: "chat@chatroom", content: "[图片]",
       media_message_key: key, media_local_id: localId, media_server_id: "server-" + localId,
@@ -44,7 +66,7 @@ function imageJob(id, key, error, sourceSha, localId) {
   };
 }
 
-test("reconciles a recovered middle source for image-tier waits", () => {
+test("reconciles a recovered middle source for image-tier waits", async () => {
   const bytes = Buffer.from("verified-middle-image");
   const middlePath = path.join(root, "middle.jpg");
   fs.writeFileSync(middlePath, bytes);
@@ -56,8 +78,8 @@ test("reconciles a recovered middle source for image-tier waits", () => {
     file_sha: middleSha, thumbnail_sha256: "a".repeat(64), middle_pending: false}]);
   const job = imageJob("middle-image-tier", key, "image-tier-not-ready", "a".repeat(64), 11);
   writeJobs([job]);
-  assert.deepEqual(reconcileRecoveredMediaJobs("2026-11-19T00:00:00.000Z"), {changed: 1});
-  const saved = JSON.parse(fs.readFileSync(process.env.WECHAT_POSTPROCESS_JOB_FILE)).jobs[0];
+  const saved = await persistedChange(job.id,
+    () => reconcileRecoveredMediaJobs("2026-11-19T00:00:00.000Z"));
   assert.equal(saved.status, "queued");
   assert.equal(saved.last_error, null);
   assert.equal(saved.event.media_file_sha256, middleSha);
@@ -67,7 +89,7 @@ test("reconciles a recovered middle source for image-tier waits", () => {
   assert.equal(saved.media_source_refresh.reason, "manifest-middle-reconciled");
 });
 
-test("reconciles temporary-new-messages-pending after middle recovery", () => {
+test("reconciles temporary-new-messages-pending after middle recovery", async () => {
   const bytes = Buffer.from("second-verified-middle");
   const middlePath = path.join(root, "middle-2.jpg");
   fs.writeFileSync(middlePath, bytes);
@@ -78,9 +100,8 @@ test("reconciles temporary-new-messages-pending after middle recovery", () => {
     captured_tier: "middle", file: middlePath, middle_sha256: middleSha,
     file_sha: middleSha, thumbnail_sha256: "b".repeat(64), middle_pending: false}]);
   writeJobs([imageJob("middle-temporary-wait", key, "temporary-new-messages-pending", "b".repeat(64), 12)]);
-  assert.deepEqual(reconcileRecoveredMediaJobs("2026-11-19T00:00:00.000Z"), {changed: 1});
-  const saved = JSON.parse(fs.readFileSync(process.env.WECHAT_POSTPROCESS_JOB_FILE)).jobs.find(job => job.id === "middle-temporary-wait");
-  assert.ok(saved);
+  const saved = await persistedChange("middle-temporary-wait",
+    () => reconcileRecoveredMediaJobs("2026-11-19T00:00:00.000Z"));
   assert.equal(saved.last_error, null);
   assert.equal(saved.event.media_file_sha256, middleSha);
   // A second pass after a scheduling yield must preserve the real backoff.
@@ -92,7 +113,7 @@ test("reconciles temporary-new-messages-pending after middle recovery", () => {
   assert.equal(fs.readFileSync(process.env.WECHAT_POSTPROCESS_JOB_FILE, "utf8"), before);
 });
 
-test("reopens an exhausted temporary wait only after verified middle recovery", () => {
+test("reopens an exhausted temporary wait only after verified middle recovery", async () => {
   const bytes = Buffer.from("exhausted-temporary-wait-middle");
   const middlePath = path.join(root, "middle-exhausted.jpg");
   fs.writeFileSync(middlePath, bytes);
@@ -110,9 +131,8 @@ test("reopens an exhausted temporary wait only after verified middle recovery", 
   job.result = {pending: true, vision_calendar: {result: {
     reason: "temporary-new-messages-pending"}}};
   writeJobs([job]);
-  assert.deepEqual(reconcileRecoveredMediaJobs("2026-11-19T00:00:00.000Z"), {changed: 1});
-  const saved = JSON.parse(fs.readFileSync(process.env.WECHAT_POSTPROCESS_JOB_FILE)).jobs
-    .find(item => item.id === "middle-exhausted-temporary");
+  const saved = await persistedChange(job.id,
+    () => reconcileRecoveredMediaJobs("2026-11-19T00:00:00.000Z"));
   assert.equal(saved.status, "queued");
   assert.equal(saved.retry_exhausted, false);
   assert.equal(saved.attempts, 2);
@@ -149,7 +169,7 @@ test("does not upgrade thumbnail-only or filtered records", () => {
   assert.equal(saved[1].last_error, "image-tier-not-ready");
 });
 
-test("refreshes only the verified source and preserves downstream failures", () => {
+test("refreshes only the verified source and preserves downstream failures", async () => {
   const {refreshStaleMiddlePaths} = require("../wechat-ingest");
   const file = path.join(root, "new-middle.jpg");
   fs.writeFileSync(file, "new middle");
@@ -164,9 +184,8 @@ test("refreshes only the verified source and preserves downstream failures", () 
   writeManifest([{...row, middle_sha256: thumb}]);
   assert.equal(refreshStaleMiddlePaths().changed, 0);
   writeManifest([row]);
-  assert.equal(refreshStaleMiddlePaths().changed, 1);
+  const saved = await persistedChange(job.id, refreshStaleMiddlePaths);
   assert.equal(refreshStaleMiddlePaths().changed, 0);
-  const saved = JSON.parse(fs.readFileSync(process.env.WECHAT_POSTPROCESS_JOB_FILE)).jobs.find(j => j.id === job.id);
   assert.equal(saved.event.media_path, file);
   assert.equal(saved.event.media_file_sha256, middle);
   for (const field of ["status", "last_error", "result", "evidence_status", "attempts"]) {
@@ -175,7 +194,7 @@ test("refreshes only the verified source and preserves downstream failures", () 
 });
 
 for (const withdrawn of [false, true]) {
-  test(withdrawn ? "exact recall closes the original retry once" : "late first thumbnail wakes the original job once", () => {
+  test(withdrawn ? "exact recall closes the original retry once" : "late first thumbnail wakes the original job once", async () => {
     const id = withdrawn ? 51 : 50;
     const key = "chat@chatroom|" + id + "|1795050050|server-" + id;
     const job = imageJob("first-source-" + id, key, withdrawn ? "no-image-file" : null, null, id);
@@ -197,9 +216,8 @@ for (const withdrawn of [false, true]) {
     }
     writeManifest([row]);
     writeJobs([job]);
-    assert.deepEqual(reconcileRecoveredMediaJobs(), {changed:1});
+    const saved = await persistedChange(job.id, reconcileRecoveredMediaJobs);
     assert.deepEqual(reconcileRecoveredMediaJobs(), {changed:0});
-    const saved = JSON.parse(fs.readFileSync(process.env.WECHAT_POSTPROCESS_JOB_FILE)).jobs.find(j => j.id === job.id);
     assert.equal(saved.attempts, job.attempts);
     if (withdrawn) {
       assert.equal(saved.status, "withdrawn");

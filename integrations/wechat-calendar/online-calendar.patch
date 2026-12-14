@@ -1,0 +1,49 @@
+--- a/context_calendar_pipeline.py
++++ b/context_calendar_pipeline.py
+@@ -1,2 +1,2 @@
+-"""Prompt screening -> explicit Gemini OpenClaw run -> verified tool receipts.
++"""Online calendar and task execution with verified tool receipts.
+
+@@ -1062,3 +1062,3 @@
+             if prior.get("status") == "noop":
+-                if not incremental and prior.get("reason") == "local-irrelevant":
++                if prior.get("reason") == "local-irrelevant":
+                     continue
+@@ -1078,12 +1078,15 @@
+     cached = journal.get(key) or {}
+-    if incremental and cached.get("ok") and cached.get("status") == "noop":
+-        # Backfill consumes evidence once; TTL is for explicit reconciliation,
+-        # not permission to replay every historical notification indefinitely.
+-        return checked_cached_result(cached, incremental=True)
+-    age = clock.time() - cached.get("cached_at", 0)
+-    if (cached.get("status") == "noop"
+-            and (cached.get("reason") != "local-irrelevant" or incremental)
+-            and cached.get("calendar_revision") == revision
+-            and 0 <= age < 21600):
+-        return {**cached, "duplicate": True}
++    if cached.get("status") == "noop":
++        # A retired prefilter never reached the online agent. Neither live
++        # ingest nor incremental catchup can consume that skip as a decision.
++        if not cached.get("ok") or cached.get("reason") == "local-irrelevant":
++            return None
++        # A pure task is a calendar noop with real side effects. Revalidate
++        # it even on an exact-key hit, including after completion or expiry.
++        if incremental or "todo_result" in cached:
++            return checked_cached_result(cached, incremental=incremental)
++        age = clock.time() - cached.get("cached_at", 0)
++        if cached.get("calendar_revision") == revision and 0 <= age < 21600:
++            return checked_cached_result(cached)
++        return None
+     if key in journal and not semantic_cache_invalid and not ignore_exact_key_cache:
+@@ -1218,4 +1221,3 @@
+             "retry_after": circuit["retry_after"], "path": "context-gemini-openclaw"}
+-    # Screening is read-only. A new arrival while it ran takes priority before
+-    # we enter the online agent's potentially mutating phase.
++    # Give new arrivals priority before starting any online writes.
+     if idle_retry_should_yield():
+--- a/antigravity_calendar.py
++++ b/antigravity_calendar.py
+@@ -63,2 +63,2 @@
+-        "JSON 为单个对象，字段 title,due_date,description,source,talker,message_time,content。明确日期时 due_date 为 YYYY-MM-DD；没有截止日期时使用 due_date=""，不得猜日期。"
++        "JSON 为单个对象，字段 title,due_date,description,source,talker,message_time,content。明确日期时 due_date 为 YYYY-MM-DD；没有截止日期时使用 due_date=\"\"，不得猜日期。"
+         "待办工具内部读回远端，按原契约复制已核验的短回执。禁止为待办运行内联 Python 或 heredoc。")

@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#f6f8f7" />
+  <title>微信 Agent 控制台</title>
+  <link rel="stylesheet" href="/style.css?v=20261214-workspace" />
+</head>
+<body>
+  <div id="login-screen" class="screen hidden">
+    <div class="login-card">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><path fill="#087d62" d="M3 30C3 12 16 5 32 5s29 7 29 25-12 26-29 26c-5 0-8 0-12-1L7 60l2-13Q3 40 3 30Z"/><path d="M20 26v6m14-9v9" stroke="white" stroke-width="5" stroke-linecap="round"/><path fill="#abeb9c" d="M46 31q1 12 14 14-12 2-14 15-2-13-15-15 13-2 15-14Z"/></svg><h1>微信 Agent</h1>
+      <p class="muted">登录后继续管理消息、日程与待办</p>
+      <input id="login-password" type="password" placeholder="登录密码" autocomplete="current-password" />
+      <button id="login-btn" type="button">登录</button>
+      <p id="login-error" class="error hidden"></p>
+    </div>
+  </div>
+
+  <div role="status" id="toast" class="toast hidden"></div>
+
+  <div id="app" class="app hidden">
+    <div class="layout">
+      <button id="menu-mask" class="hidden" aria-label="收起菜单"></button>
+      <nav id="sidebar" class="sidebar" aria-label="工作区">
+        <div class="brand"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><path fill="#087d62" d="M3 30C3 12 16 5 32 5s29 7 29 25-12 26-29 26c-5 0-8 0-12-1L7 60l2-13Q3 40 3 30Z"/><path d="M20 26v6m14-9v9" stroke="white" stroke-width="5" stroke-linecap="round"/><path fill="#abeb9c" d="M46 31q1 12 14 14-12 2-14 15-2-13-15-15 13-2 15-14Z"/></svg>微信 Agent</div>
+        <span class="nav-label">工作台</span>
+        <button type="button" class="nav-item" data-view="chat"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19l-5 2 1-5a9 9 0 1 1 4 3ZM9 11h.2m3 0h.2m3 0h.2"/></svg>对话</button>
+        <button type="button" class="nav-item" data-view="calendar"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM8 3v4m8-4v4M3 10h18M9 15l2 2 4-4"/></svg>日程与待办</button>
+<span class="nav-label">管理</span>
+        <button type="button" class="nav-item" data-view="groups"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5q0-2 2-2h7l9 9q1 1 0 2l-7 7q-1 1-2 0l-9-9ZM7 8a1 1 0 1 0 2 0 1 1 0 1 0-2 0"/></svg>群与标签</button>
+        <button type="button" class="nav-item" data-view="people"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20a7 7 0 0 1 14 0M7 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M18 5a4 4 0 0 1 0 6m1 4q3 1 3 5"/></svg>人物档案</button>
+        <button type="button" class="nav-item" data-view="autoreply"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h12m4 0h2M3 17h3m4 0h11M15 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M5 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0"/></svg>自动回复</button>
+        <button type="button" class="nav-item" data-view="upload"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2ZM12 17v-6m-3 3 3-3 3 3"/></svg>知识库</button>
+
+        <button id="logout-btn" type="button" class="nav-item logout"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5q-2 0-2 2v12q0 2 2 2h5M9 12h12m-5-5 5 5-5 5"/></svg>退出登录</button>
+      </nav>
+      <main class="main">
+        <header class="topbar">
+          <button id="menu-toggle" type="button" class="icon-btn" aria-expanded="false" aria-controls="sidebar" aria-label="菜单"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+          <strong id="page-title">对话</strong>
+          <span id="agent-badge" class="badge"></span>
+          <span id="connection-status" class="connection-status" aria-live="polite"><i></i>连接中</span>
+        </header>
+        <!-- 群与标签 -->
+        <section id="view-groups" class="view">
+          <div class="view-header">
+            <h2>群与联系人</h2>
+            <p class="muted">用标签筛选联系人。勾选自动回复后可选择回复范围，群聊仅在单独 @ 我时回复。</p>
+            <div class="toolbar row">
+              <input id="group-search" type="search" placeholder="搜索名称或 ID…" />
+              <select id="group-filter">
+                <option value="">全部标签</option>
+              </select>
+              <button id="refresh-groups-btn" type="button" class="ghost-btn">刷新</button>
+            </div>
+            <div class="row">
+              <input id="new-category" type="text" placeholder="新标签名称" />
+              <button id="add-category-btn" type="button">添加标签</button>
+              <button id="sync-names-btn" type="button" class="ghost-btn">同步微信昵称</button>
+            </div>
+          </div>
+          <div id="category-chips" class="chips"></div>
+          <div id="groups-stats" class="stats muted"></div>
+          <div id="groups-list" class="groups-list"></div>
+        </section>
+
+        <!-- People profiles -->
+        <section id="view-people" class="view">
+          <div class="view-header">
+            <h2>人物档案</h2>
+            <p class="muted">按私聊记录数量排序。你补充的印象仅用于帮助判断语气和交流边界。</p>
+            <div class="toolbar row people-toolbar">
+              <input id="people-search" type="search" placeholder="搜索姓名、别名或印象…" />
+              <button id="refresh-people-btn" type="button" class="ghost-btn">刷新档案</button>
+            </div>
+            <div id="people-stats" class="stats muted"></div>
+          </div>
+          <div id="people-list" class="people-list"></div>
+          <div id="person-detail-modal" class="person-modal hidden" role="dialog" aria-modal="true" aria-labelledby="person-detail-title">
+            <div class="person-modal-backdrop" data-close-person-modal></div>
+            <div class="person-modal-panel">
+              <div class="person-modal-head">
+                <h2 id="person-detail-title">人物详情</h2>
+                <button type="button" class="icon-btn" data-close-person-modal aria-label="关闭人物详情">✕</button>
+              </div>
+              <div id="person-detail-body" class="person-modal-body"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Auto-reply -->
+        <section id="view-autoreply" class="view">
+          <div class="view-header">
+            <h2>自动回复</h2>
+            <p class="muted">总开关 + 白名单摘要。具体勾选请在「群与标签」页操作。</p>
+            <ul class="muted tier-legend">
+              <li><strong>工作</strong> — 仅工作相关；私人问题过滤/回避（出口深度审核）</li>
+              <li><strong>朋友</strong> — 可聊生活但有边界；不冒犯、不透露他人姓名（出口编故事/润色）</li>
+              <li><strong>无限</strong> — 无限制（Dashboard 对话默认此级别）</li>
+            </ul>
+          </div>
+          <div class="settings-card">
+            <label class="toggle-row">
+              <input id="ar-enabled" type="checkbox" />
+              <span>启用自动回复（总开关）</span>
+            </label>
+            <div class="field">
+              <label>已勾选白名单（<span id="ar-whitelist-count">0</span>）</label>
+              <div id="ar-whitelist" class="whitelist-list"></div>
+              <p class="hint">在「群与标签」页勾选联系人并选择工作 / 朋友 / 无限</p>
+            </div>
+            <button id="save-ar-btn" type="button">保存总开关</button>
+          </div>
+        </section>
+
+        <!-- Upload -->
+        <section id="view-upload" class="view">
+          <div class="view-header">
+            <h2>语料上传</h2>
+            <p class="muted">上传表格或文档，选择哪些联系人可以在自动回复中用到这些内容。</p>
+          </div>
+          <div class="settings-card upload-card">
+            <div class="field">
+              <label>分级（必选）</label>
+              <div class="tier-pick upload-tier">
+                <label class="tier-radio on">
+                  <input type="radio" name="upload-tier" value="work" checked />
+                  工作
+                </label>
+                <label class="tier-radio on">
+                  <input type="radio" name="upload-tier" value="private" />
+                  私人
+                </label>
+              </div>
+              <p class="hint">工作：家长成绩、教务表格；私人：仅 unlimited/朋友级联系人可检索</p>
+            </div>
+            <div class="field">
+              <label for="upload-title">标题（可选）</label>
+              <input id="upload-title" type="text" placeholder="如：2026 春学期物理限时训练" />
+            </div>
+            <div class="field">
+              <label for="upload-note">备注（可选）</label>
+              <input id="upload-note" type="text" placeholder="如：家长问分时用这份" />
+            </div>
+            <div class="field">
+              <label for="upload-file">文件</label>
+              <input id="upload-file" type="file" accept=".xlsx,.xls,.xlsm,.csv,.md,.txt,.json" />
+              <p class="hint">支持 xlsx / xls / csv / md / txt，最大 25MB</p>
+            </div>
+            <button id="upload-btn" type="button">上传并入库</button>
+            <p id="upload-status" class="muted"></p>
+          </div>
+          <div class="view-header"><h3>最近上传</h3></div>
+          <div id="upload-list" class="upload-list"></div>
+        </section>
+
+        <!-- Chat -->
+        <section id="view-chat" class="view active">
+          <div id="chat-messages" class="chat-messages" role="log" aria-label="对话记录" aria-live="polite">
+            <div class="chat-empty">
+              <div class="welcome-symbol"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><path fill="#087d62" d="M3 30C3 12 16 5 32 5s29 7 29 25-12 26-29 26c-5 0-8 0-12-1L7 60l2-13Q3 40 3 30Z"/><path d="M20 26v6m14-9v9" stroke="white" stroke-width="5" stroke-linecap="round"/><path fill="#abeb9c" d="M46 31q1 12 14 14-12 2-14 15-2-13-15-15 13-2 15-14Z"/></svg></div>
+              <h1>今天想处理什么？</h1>
+              <p>从微信消息、待办或文件开始。</p>
+              <div class="suggestions"><button type="button" data-prompt="汇总今天群里的重要通知，标出需要我回复的消息。"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19l-5 2 1-5a9 9 0 1 1 4 3ZM9 11h.2m3 0h.2m3 0h.2"/></svg>梳理群消息<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg></button>
+<button type="button" data-prompt="帮我检查今天还没完成的待办，按紧急程度排序。"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM8 3v4m8-4v4M3 10h18M9 15l2 2 4-4"/></svg>核对待办<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg></button>
+<button type="button" data-prompt="帮我查看最近收到的文件，概括主要内容和需要我做的事。"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2ZM12 17v-6m-3 3 3-3 3 3"/></svg>分析文件<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg></button>
+</div>
+            </div>
+          </div>
+          <div class="composer-wrap">
+            <div class="chat-composer">
+              <textarea id="chat-input" aria-label="输入消息" rows="1" placeholder="问问微信 Agent…"></textarea>
+              <div class="chat-delivery">
+                <label for="chat-delivery-target"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2ZM11 18h2"/></svg>回复至</label>
+                <select id="chat-delivery-target">
+                  <option value="filehelper" selected>文件传输助手</option>
+                  <option value="test">测试小号</option>
+                  <option value="browser">仅网页</option>
+                </select>
+                <button id="chat-send" type="button" title="发送" aria-label="发送" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></button>
+              </div>
+            </div>
+            <div class="composer-footer">
+              <button id="new-chat" disabled type="button"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>新对话</button>
+              <span id="chat-delivery-status" role="status"></span>
+              <span class="key-hint">Enter 发送 · Shift + Enter 换行</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Calendar -->
+        <section id="view-calendar" class="view">
+          <div class="view-header">
+            <h2>日程与待办</h2>
+            <p class="hint cal-hint">与飞书双向同步，每 30 秒刷新。编辑时暂停刷新。</p>
+          </div>
+          <section class="media-status-panel" aria-live="polite">
+            <div class="media-status-head"><h3>图片处理</h3><span id="media-status-updated" class="muted">读取中…</span></div>
+            <div id="media-status-content" class="media-status-content"><span class="muted">正在读取队列…</span></div>
+          </section>
+          <div id="calendar-content"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/app.js?v=20261214-workspace"></script>
+</body>
+</html>

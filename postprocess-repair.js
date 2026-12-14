@@ -60,6 +60,39 @@ function recordRepairPriorityYield(job, {historical = false, now = new Date().to
   return true;
 }
 
+const POSTPROCESS_MAX_ATTEMPTS = Math.min(2, Math.max(1,
+  Math.floor(Number(process.env.WECHAT_POSTPROCESS_MAX_ATTEMPTS) || 2)));
+
+const VERIFIED_MIDDLE_RECOVERY_FIX_ID = "verified-middle-recovery-v1";
+
+function recoveryPending(job) {
+  const recovery = job?.recovery_execution;
+  const proof = recovery?.proof;
+  // Historical recovery markers were granted without message/source proof.
+  // Only the manifest-backed middle-source recovery created below can enter
+  // the worker. Its original attempt budget remains immutable.
+  return Boolean(recovery?.fix_id === VERIFIED_MIDDLE_RECOVERY_FIX_ID &&
+    recovery.pending === true && recovery.job_id === job?.id &&
+    proof?.ok === true && proof.fix_id === VERIFIED_MIDDLE_RECOVERY_FIX_ID &&
+    proof.job_id === job?.id &&
+    proof.attempts === Number(job.attempts || 0) &&
+    proof.last_error === recovery.previous_error &&
+    /^[a-f0-9]{64}$/.test(String(proof.file_sha || "")) &&
+    proof.message_key === String(job.event?.media_message_key || "") &&
+    job.retry_exhausted !== true);
+}
+
+function canRunPostprocess(job) {
+  return (((job.status === "queued" || job.status === "retry") && (repairPending(job) || recoveryPending(job))) ||
+    (job.status === "queued" && !job.retry_exhausted &&
+      Number(job.attempts || 0) < POSTPROCESS_MAX_ATTEMPTS &&
+      Number(job.media_waits || 0) < POSTPROCESS_MAX_ATTEMPTS));
+}
+
+function isPostprocessReady(job, now = Date.now()) {
+  return canRunPostprocess(job) && Number(job.next_attempt_at_ms || 0) <= now;
+}
+
 // One verified recovery execution, separate from the original attempt budget.
 function repairPending(job) {
   const grant = job?.repair_execution;
@@ -190,7 +223,7 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
   if (request.fix_id === 'verified-provider-recovery-v1') {
     const crypto = require('node:crypto');
     const old = job?.repair_execution;
-    const root = process.env.WECHAT_WORKSPACE || '/home/su/.openclaw/workspace-wechat';
+    const root = process.env.WECHAT_WORKSPACE || require('node:path').join(require('node:os').homedir(), '.openclaw/workspace-wechat');
     const pipeline = root + '/skills/wechat-calendar/context_calendar_pipeline.py';
     let pipelineSha = '';
     try { pipelineSha = crypto.createHash('sha256').update(require('node:fs').readFileSync(pipeline)).digest('hex'); } catch {}
@@ -278,7 +311,7 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
         (job.repair_execution_history || []).some(g => g.fix_id === request.fix_id))
       throw new Error('schema-preflight-resume-not-verified');
     const fs=require('node:fs'), crypto=require('node:crypto');
-    const root=process.env.WECHAT_WORKSPACE || '/home/su/.openclaw/workspace-wechat';
+    const root=process.env.WECHAT_WORKSPACE || require('node:path').join(require('node:os').homedir(), '.openclaw/workspace-wechat');
     for (const [file, expected] of [
       ['skills/wechat-media/readonly_calendar_proof.py', proof.verifier_sha256],
       ['skills/wechat-calendar/context_calendar_pipeline.py', proof.screen_sha256],
@@ -310,7 +343,7 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
         (job.repair_execution_history || []).some(g => g.fix_id === request.fix_id))
       throw new Error('calendar-readonly-execution-not-verified');
     const fs = require('node:fs'), crypto = require('node:crypto');
-    const root = process.env.WECHAT_WORKSPACE || '/home/su/.openclaw/workspace-wechat';
+    const root = process.env.WECHAT_WORKSPACE || require('node:path').join(require('node:os').homedir(), '.openclaw/workspace-wechat');
     for (const [file, expected] of [
       ['skills/wechat-antigravity/handoff.py', proof.handoff_sha256],
       ['skills/wechat-media/readonly_calendar_proof.py', proof.verifier_sha256],
@@ -337,7 +370,7 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
         proof.previous_execution_started_at !== old?.started_at && !(proof.previous_execution_started_at == null && !old) ||
         request.expected_attempts !== job.attempts || request.expected_error !== job.last_error ||
         proof.attempts !== job.attempts || proof.last_error !== job.last_error ||
-        proof.source_sha256 !== '2da81458ea438f26102c69fd033d78f2459d16cbb9efc0ee68c3cca56485b2ab' ||
+        proof.source_sha256 !== '29c09a20a13f018a6137ea247a913c5501d05195d2adb8b625be4cdd9e8474cf' ||
         !/^[a-f0-9]{64}$/.test(proof.cache_sha256 || '') ||
         proof.file_sha !== job.event?.media_file_sha256 || proof.message_key !== job.event?.media_message_key ||
         JSON.stringify(proof.original_event) !== JSON.stringify(job.event) ||
@@ -611,4 +644,6 @@ function mergeCompletedIrrelevantMedia(job, proof, classify, now = new Date().to
   return job;
 }
 
-module.exports = {isPreCalendarImageWait, repairPending, recordRepairPriorityYield, grantRepair, grantRootCauseRepair, grantProviderRetry, isProviderRetryEligible, refreshQueuedMedia, mergeCompletedCalendar, mergeCompletedIrrelevantMedia};
+module.exports = {
+  POSTPROCESS_MAX_ATTEMPTS, VERIFIED_MIDDLE_RECOVERY_FIX_ID, recoveryPending, isPostprocessReady, canRunPostprocess,
+  isPreCalendarImageWait, repairPending, recordRepairPriorityYield, grantRepair, grantRootCauseRepair, grantProviderRetry, isProviderRetryEligible, refreshQueuedMedia, mergeCompletedCalendar, mergeCompletedIrrelevantMedia};
