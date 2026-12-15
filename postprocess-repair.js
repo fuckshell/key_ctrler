@@ -351,7 +351,7 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
         proof.previous_execution_started_at !== old?.started_at && !(proof.previous_execution_started_at == null && !old) ||
         request.expected_attempts !== job.attempts || request.expected_error !== job.last_error ||
         proof.attempts !== job.attempts || proof.last_error !== job.last_error ||
-        proof.source_sha256 !== 'a1d222f4f8b5f855b04452cb8b2cefbd750bceee705795d28b25ebf58bbf7f42' ||
+        proof.source_sha256 !== 'be3461bd3cb4b3162bbef66e851049df0bdc605674f70ea6b1a9c39bc2ae757b' ||
         !/^[a-f0-9]{64}$/.test(proof.cache_sha256 || '') ||
         proof.file_sha !== job.event?.media_file_sha256 || proof.message_key !== job.event?.media_message_key ||
         JSON.stringify(proof.original_event) !== JSON.stringify(job.event) ||

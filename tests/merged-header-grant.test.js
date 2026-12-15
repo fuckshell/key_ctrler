@@ -34,7 +34,7 @@ function cacheFixture() {
   job.repair_execution.priority_yield_history=[];
   request.fix_id='verified-flash-cache-v1';request.expected_error=job.last_error;
   Object.assign(proof,{fix_id:request.fix_id,last_error:job.last_error,cache_sha256:'c'.repeat(64),
-    source_sha256:'a1d222f4f8b5f855b04452cb8b2cefbd750bceee705795d28b25ebf58bbf7f42'});
+    source_sha256:'be3461bd3cb4b3162bbef66e851049df0bdc605674f70ea6b1a9c39bc2ae757b'});
   return data;
 }
 test('verified new Flash cache authorizes once, preserving historical attempts',()=>{

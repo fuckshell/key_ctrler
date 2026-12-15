@@ -406,13 +406,20 @@
 +                "model" if "confidence" in cached_record else "unknown"),
              "evidence": cached_record.get("evidence") or [],
              "content_type": cached_record.get("content_type") or "other",
-@@ -1870,5 +1698,4 @@
+@@ -1864,4 +1692,6 @@
+         if not isinstance(local, dict):
+             local = {"ok": False, "reason": "subscription-summary-empty", "confidence": 0}
++        if local.get("error"):
++            local = {**local, "ok": False}
+         if not local.get("ok") and local.get("api_fallback_exhausted"):
+             from image_retry import finish_summary
+@@ -1870,5 +1700,4 @@
              finish_summary(file_sha, result, low_resolution=coarse_only)
              return result
 -        local_table_incomplete = _is_complex_table_result(local) and not _table_mapping_complete(local)
          failure = str(local.get("reason") or local.get("error") or "").lower()
          transient_failure = not local.get("ok") and any(x in failure for x in (
-@@ -1928,13 +1755,10 @@
+@@ -1928,13 +1757,10 @@
          weak = local.get("ok") and is_weak_summary(local.get("answer"))
 <SPACE>
 -        complex_table = _is_complex_table_result(local)
@@ -430,7 +437,7 @@
 +            and (complex_table or (not weak and float(local.get("confidence") or 0) >= SUMMARY_MIN_CONF))
          )
          local_content_type = str(local.get("content_type") or "other").lower()
-@@ -1951,7 +1775,5 @@
+@@ -1951,7 +1777,5 @@
              and likely_important
              and not (not detail_requested and is_screening_complete(local) and not complex_table)
 -            # A fallback summary is still only the first read of a table.
@@ -439,7 +446,7 @@
 +            # Only an explicit need for detail warrants a second table read.
              and (not api_attempted or (complex_table and local.get("ok")))
              and policy.allow_gemini
-@@ -1975,14 +1797,13 @@
+@@ -1975,14 +1799,13 @@
                  if not isinstance(gemini, dict):
                      gemini = {"ok": False, "reason": "detail-summary-empty", "confidence": 0}
 -                if gemini.get("tier") == "table_transcript":
@@ -462,7 +469,7 @@
 +                    gemini = {**gemini, "ok": False, "reason": "ocr-empty"}
              else:
                  gemini = _gemini_structured_summary(
-@@ -1996,27 +1817,10 @@
+@@ -1996,27 +1819,12 @@
              if not isinstance(gemini, dict):
                  gemini = {"ok": False, "reason": "gemini-summary-empty", "confidence": 0}
 -            gemini_weak = gemini.get("ok") and is_weak_summary(gemini.get("answer"))
@@ -488,6 +495,8 @@
 -                    )
 -                )
 -            ):
++            if gemini.get("error"):
++                gemini = {**gemini, "ok": False}
 +            if (gemini.get("ok") and _has_text(gemini.get("answer"))
 +                    and gemini.get("screening_decision") == "summary_complete"
 +                    and (complex_table or gemini.get("content_type") == "table"
@@ -496,7 +505,7 @@
 +                             and float(gemini.get("confidence") or 0) >= SUMMARY_MIN_CONF))):
                  local = gemini
                  weak = False
-@@ -2031,11 +1835,9 @@
+@@ -2031,11 +1839,9 @@
          # image is allowed into the Agent. Keep any evidence-backed local result;
          # Source acquisition ends at the native middle image.
 -        local_complete = _table_mapping_complete(local)
@@ -509,20 +518,20 @@
 -            and local_complete
              and not complex_table
          )
-@@ -2046,5 +1848,4 @@
+@@ -2046,5 +1852,4 @@
                  "error": local.get("reason") or local.get("error") or (
                      "image-tier-not-ready" if complex_table and not is_interactive_vision_ready(manifest_row, path)
 -                    else "table-row-mapping-incomplete" if complex_table
                      else "summary-confidence-gate"),
                  "confidence": float(local.get("confidence") or 0),
-@@ -2076,5 +1877,5 @@
+@@ -2076,5 +1881,5 @@
              table_rows=local.get("table_rows") or [],
              model_confidence=local.get("model_confidence"),
 -            confidence_source=local.get("confidence_source") or "model",
 +            confidence_source=local.get("confidence_source") or ("model" if "confidence" in local else "unknown"),
              screening_decision=local.get("screening_decision") or "",
              screening_reason=local.get("screening_reason") or "",
-@@ -2096,6 +1897,7 @@
+@@ -2096,6 +1901,7 @@
 <SPACE>
 <SPACE>
 -def accepted_table_read(source_sha, *, receipt=None):
@@ -532,7 +541,7 @@
 +    if not isinstance(source_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", source_sha):
          return None
      directory = WORKSPACE / "state/table-read-evidence" / source_sha
-@@ -2106,14 +1908,25 @@
+@@ -2106,14 +1912,25 @@
          try:
              record = json.loads(file.read_text())
 +            if record.get("source_sha256") != source_sha or not is_flash_record(record):
@@ -566,7 +575,7 @@
 +            return result
          except (OSError, ValueError, KeyError, TypeError, AttributeError):
              continue
-@@ -2121,30 +1934,10 @@
+@@ -2121,30 +1938,10 @@
 <SPACE>
 <SPACE>
 +def accepted_table_read(source_sha, *, receipt=None):
@@ -602,7 +611,7 @@
 +    return _saved_ocr(source_sha, receipt=receipt, table=False)
 <SPACE>
 <SPACE>
-@@ -2201,22 +1994,18 @@
+@@ -2201,22 +1998,18 @@
      q = (question or "这张图里是什么？").strip()
      is_schedule_ocr = q == SCHEDULE_OCR_QUESTION.strip() or "逐字转写" in q
 +    if is_schedule_ocr and (not path.is_file() or file_sha256(path) != file_sha):
@@ -635,7 +644,7 @@
 +                and record.get("source_sha256", file_sha) == file_sha):
              return {**record, "ok": True, "tier": "detail", "cache_hit": True}
 <SPACE>
-@@ -2245,19 +2034,9 @@
+@@ -2245,19 +2038,11 @@
          }
 <SPACE>
 -    # Dense timetables are a known local-model failure mode: qwen may emit a
@@ -654,17 +663,19 @@
 -    local_weak = local.get("ok") and (
 -        is_weak_summary(local.get("answer")) or schedule_incomplete
 -    )
++    if local.get("error"):
++        local = {**local, "ok": False}
 +    local_weak = local.get("ok") and is_weak_summary(local.get("answer"))
      local_confident = (
          local.get("ok")
-@@ -2273,5 +2052,5 @@
+@@ -2273,5 +2058,5 @@
 <SPACE>
      gem_reason = (
 -        "program-incomplete-table"
 +        "ocr-requested"
          if is_schedule_ocr
          else ("local-low-confidence" if local.get("ok") else "local-failed-or-overloaded")
-@@ -2289,49 +2068,18 @@
+@@ -2289,49 +2074,20 @@
              )
          if is_schedule_ocr:
 -            # Exam/meeting notices are not weekly lesson grids. Read their
@@ -709,6 +720,8 @@
 -                plain = accepted_plain_read(file_sha, receipt=gem["read_receipt"])
 -                if plain:
 -                    return plain
++            if gem.get("error"):
++                return {**gem, "ok": False, "tier": "detail"}
 +            if gem.get("ok") and gem.get("source_sha256", file_sha) != file_sha:
 +                return {"ok": False, "tier": "detail", "error": "image-source-mismatch"}
              if gem.get("ok") and gem.get("read_receipt"):
@@ -722,15 +735,15 @@
 +                return {"ok": False, "tier": "detail", "error": "ocr-receipt-mismatch"}
          else:
              gem = _gemini_api(
-@@ -2341,6 +2089,5 @@
+@@ -2341,6 +2097,5 @@
                  model=GEMINI_MODEL,
              )
 -        gem_complete = not is_schedule_ocr or _schedule_ocr_mapping_complete(gem.get("answer") or "")
 -        if gem.get("ok") and gem_complete:
-+        if gem.get("ok") and _has_text(gem.get("answer")):
++        if gem.get("ok") and not gem.get("error") and _has_text(gem.get("answer")):
              set_detail_answer(file_sha, q, gem["answer"], provider=gem.get("provider", "gemini"),
                                model=gem.get("model") or "", path=str(path), verification=gem)
-@@ -2348,9 +2095,9 @@
+@@ -2348,9 +2103,9 @@
              gem["gemini_reason"] = gem_reason
              return gem
 -        gem_failure = gem.get("reason") or gem.get("error") or ("schedule-row-mapping-incomplete" if gem.get("ok") else "gemini-failed")
@@ -742,7 +755,7 @@
 +    if local.get("ok"):
          set_detail_answer(file_sha, q, local["answer"], provider=local.get("provider", FLASH_PROVIDER), model=local.get("model") or "", path=str(path))
          local["tier"] = "detail"
-@@ -2364,6 +2111,5 @@
+@@ -2364,6 +2119,5 @@
          "tier": "detail",
          "error": gem_failure if is_schedule_ocr else (
 -            "schedule-row-mapping-incomplete" if schedule_incomplete else
@@ -750,7 +763,7 @@
 +            local.get("reason") or local.get("error") or "vision-failed"),
          "gemini_skipped": gem_reason,
          "gemini_error": gem_failure,
-@@ -2477,5 +2223,6 @@
+@@ -2477,5 +2231,6 @@
 <SPACE>
  def schedule_ocr_mapping_complete(text: str) -> bool:
 -    pass
@@ -758,7 +771,7 @@
 +    return _has_text(text)
 <SPACE>
 <SPACE>
-@@ -2500,9 +2247,5 @@
+@@ -2500,9 +2255,5 @@
      from image_store import (
          SCHEDULE_OCR_QUESTION,
 -        get_schedule_ocr,
@@ -768,7 +781,7 @@
 -        set_schedule_ocr,
      )
 <SPACE>
-@@ -2515,27 +2258,21 @@
+@@ -2515,27 +2266,21 @@
          return {"ok": False, "reason": "image-tier-not-ready", "tier": "schedule_ocr"}
 <SPACE>
 +    if not path.is_file() or file_sha256(path) != file_sha:
@@ -807,7 +820,7 @@
 +                        "cache_hit": True, "answer": record[key], "tier": "schedule_ocr", "tags": tags}
 <SPACE>
      if not user_asked and not image_likely_work_related(file_sha, policy, manifest_row)[0]:
-@@ -2554,43 +2291,5 @@
+@@ -2554,43 +2299,5 @@
          allow_plain_text=allow_plain_text,
      )
 -    if result.get("tier") in {"plain_text", "table_transcript"}:
@@ -854,7 +867,7 @@
      return result
 --- a/skills/wechat-calendar/vision_calendar_bridge.py
 +++ b/skills/wechat-calendar/vision_calendar_bridge.py
-@@ -557,4 +557,8 @@
+@@ -557,8 +557,13 @@
 <SPACE>
 <SPACE>
 +def _ocr_text(value) -> str:
@@ -863,7 +876,13 @@
 +
  def completed_flash_result(row: dict) -> bool:
      """Only a completed cloud Flash read can replace further image work."""
-@@ -576,4 +580,7 @@
+     producer_done = (
+-        str(row.get("vision_state") or "") == "done"
++        row.get("ok", True) is True and not row.get("error")
++        and str(row.get("vision_state") or "") == "done"
+         and str(row.get("status") or "") in {"done", "pending"}
+         and row.get("summary_provider") in {"gemini", "gemini-api", "antigravity-subscription"}
+@@ -576,4 +581,7 @@
      # back through middle-only OCR. Explicit needs_detail and pending/failed
      # records must never acquire completion through this compatibility path.
 +    if row.get("summary_content_type") == "table":
@@ -871,7 +890,7 @@
 +                    and (_ocr_text(row.get("summary")) or _ocr_text(row.get("attachment_text"))))
      try:
          confidence = float(row.get("summary_confidence") or 0)
-@@ -591,10 +598,17 @@
+@@ -591,10 +599,17 @@
 <SPACE>
  def get_schedule_vision_text(path: Path, sha: str, row: dict, *, allow_run: bool = False) -> str:
 -    """Read shared schedule_ocr cache only; vision runs in distill_media.ensure_schedule_ocr."""
@@ -891,7 +910,7 @@
 +    from vision_pipeline import verified_coarse_source
      if (sha and sha == row.get("file_sha") and not is_requested(row)
              and verified_coarse_source(row, path)):
-@@ -687,14 +701,12 @@
+@@ -687,14 +702,12 @@
              }
              return ""
 -        values = [str(row.get(key) or "").strip() for key in ("attachment_text", "summary")]
@@ -912,19 +931,21 @@
 +        return cached
 <SPACE>
      if not allow_run:
-@@ -740,5 +752,5 @@
+@@ -740,5 +753,5 @@
              manifest_row=row,
              user_asked=True,
 -            allow_plain_text=triage.get("content_type") != "table",
 +            allow_plain_text=True,
              calendar_screening=(triage.get("relevance") == "uncertain" and triage.get("content_type") != "table" and not is_requested(row)),
          )
-@@ -748,12 +760,16 @@
+@@ -748,12 +761,18 @@
          row["_vision_error"] = f"{type(exc).__name__}:{exc}"
          return ""
 -    row["_vision_result"] = result if isinstance(result, dict) else {}
 +    if not isinstance(result, dict):
 +        result = {"ok": False, "reason": "invalid-ocr-result"}
++    if result.get("error"):
++        result = {**result, "ok": False}
 +    row["_vision_result"] = result
 +    if result.get("ok") is not True:
 +        return ""
@@ -941,14 +962,14 @@
 +    return answer
 <SPACE>
 <SPACE>
-@@ -947,5 +963,5 @@
+@@ -947,5 +966,5 @@
 <SPACE>
      cache_only = cache_only or bool(payload.get("cache_only"))
 -    vision_text = (payload.get("ocr_text") or "").strip()
 +    vision_text = _ocr_text(payload.get("ocr_text"))
      sha = (payload.get("file_sha") or "").strip()
      message_key = message_key_from_payload(payload)
-@@ -1000,5 +1016,6 @@
+@@ -1000,5 +1019,6 @@
              vision_text = ""
 <SPACE>
 -    if not vision_text or (len(vision_text) < 20 and (row or {}).get("_vision_result", {}).get("tier") not in {"plain_text", "table_transcript"} and not completed_flash_result(row or {})):
@@ -956,14 +977,14 @@
 +    if not vision_text:
          triage = (row or {}).get("_calendar_triage") or {}
          if triage.get("relevance") == "irrelevant":
-@@ -1021,5 +1038,5 @@
+@@ -1021,5 +1041,5 @@
          return {
              "ok": False,
 -            "retryable": ocr_failure != "schedule-row-mapping-incomplete" and vision_result.get("retryable") is not False,
 +            "retryable": vision_result.get("retryable") is not False,
              "reason": "triage-providers-failed" if triage_failed else (ocr_failure or ("waiting-media-upgrade" if waiting else "ocr-cache-empty")),
              "sha": sha[:12] if sha else "",
-@@ -1109,5 +1126,5 @@
+@@ -1109,5 +1129,5 @@
          talker = row.get("talker") or ""
          vision_text = get_schedule_ocr(sha) or migrate_legacy_schedule_ocr(sha) or ""
 -        if not vision_text or is_weak_summary(vision_text):
@@ -1088,7 +1109,7 @@
 <SPACE>
  FIX = 'verified-flash-cache-v1'
 -VISION_SHA = '29c09a20a13f018a6137ea247a913c5501d05195d2adb8b625be4cdd9e8474cf'
-+VISION_SHA = 'a1d222f4f8b5f855b04452cb8b2cefbd750bceee705795d28b25ebf58bbf7f42'
++VISION_SHA = 'be3461bd3cb4b3162bbef66e851049df0bdc605674f70ea6b1a9c39bc2ae757b'
 <SPACE>
 <SPACE>
 @@ -13,5 +13,5 @@
@@ -2000,9 +2021,35 @@
      # Do not replace the whole manifest from a long-running snapshot: the
 --- a/skills/wechat-media/image_store.py
 +++ b/skills/wechat-media/image_store.py
-@@ -270,4 +270,20 @@
+@@ -210,5 +210,8 @@
+<SPACE>
+ def get_thumb_summary(sha: str) -> str | None:
+-    return get_thumb_record(sha).get("summary")
++    hit = get_thumb_record(sha)
++    if (_read_succeeded(hit) and hit.get("source_sha256", sha) == sha):
++        return hit.get("summary")
++    return None
 <SPACE>
 <SPACE>
+@@ -263,9 +266,31 @@
+<SPACE>
+<SPACE>
++def _read_succeeded(record: dict) -> bool:
++    # Older successful records have no ok field. Never promote an explicit
++    # provider failure just because it also returned partial text.
++    return record.get("ok", True) is True and not record.get("error")
++
++
+ def is_flash_record(record: dict) -> bool:
+-    """A cache hit must prove its producer; 'cache' is not a model."""
++    """Only a usable response from a known Flash producer can be reused."""
++    if not _read_succeeded(record):
++        return False
+     model = str(record.get("model") or "").lower()
+     return (record.get("provider") in {"antigravity-subscription", "gemini"}
+             and ("flash" in model or (model == "gemini-4-hydrogen-medium" and record.get("provider") == "antigravity-subscription")) and not any(x in model for x in ("pro", "argon", "auto")))
++
++
 +def completed_flash_read(record: dict, sha: str) -> bool:
 +    """A completed model read may be short, partial, or unscored.
 +
@@ -2011,44 +2058,47 @@
 +    This says nothing about whether the content is relevant.
 +    """
 +    text = record.get("answer") if "answer" in record else record.get("summary")
-+    return bool(sha and record.get("ok", True) is True
-+                and not record.get("error")
-+                and record.get("source_sha256", sha) == sha
++    return bool(sha and record.get("source_sha256", sha) == sha
 +                and is_flash_record(record)
 +                and record.get("screening_decision") == "summary_complete"
 +                and isinstance(text, str) and text.strip())
-+
-+
- def is_screening_complete(record: dict) -> bool:
-     """Accept an evidence-backed screening decision without inflating OCR confidence.
-@@ -371,5 +387,5 @@
+<SPACE>
+<SPACE>
+@@ -371,5 +396,5 @@
          # A sibling may have completed a more detailed read while triage ran.
          # Never overwrite its result with a less detailed classification.
 -        if is_screening_complete(previous):
 +        if completed_flash_read(previous, sha):
              return False
          bucket["thumb"] = entry
-@@ -426,6 +442,10 @@
+@@ -385,5 +410,7 @@
+ def get_detail_answer(sha: str, question: str) -> str | None:
+     hit = get_detail_record(sha, question)
+-    return hit.get("answer") if is_flash_record(hit) else None
++    if is_flash_record(hit) and hit.get("source_sha256", sha) == sha:
++        return hit.get("answer")
++    return None
+<SPACE>
+<SPACE>
+@@ -426,6 +453,9 @@
  def get_schedule_ocr(sha: str) -> str | None:
      record = get_schedule_record(sha)
 -    hit = record.get("text") if is_flash_record(record) else None
 -    return hit.strip() if hit else None
 +    hit = record.get("text")
 +    if (is_flash_record(record) and record.get("source_sha256", sha) == sha
-+            and record.get("ok", True) is True and not record.get("error")
 +            and isinstance(hit, str) and hit.strip()):
 +        return hit.strip()
 +    return None
 <SPACE>
 <SPACE>
-@@ -447,6 +467,8 @@
+@@ -447,6 +477,7 @@
      """Promote old per-question cache entry to shared schedule_ocr slot."""
      record = get_detail_record(sha, SCHEDULE_OCR_QUESTION)
 -    legacy = get_detail_answer(sha, SCHEDULE_OCR_QUESTION)
 -    if legacy and not is_weak_summary(legacy):
 +    legacy = record.get("answer")
 +    if (is_flash_record(record) and record.get("source_sha256", sha) == sha
-+            and record.get("ok", True) is True and not record.get("error")
 +            and isinstance(legacy, str) and legacy.strip()):
          set_schedule_ocr(sha, legacy, provider=record["provider"],
                           model=record["model"], path=record.get("path") or "")

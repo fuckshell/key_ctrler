@@ -13,7 +13,7 @@ python3 integrations/wechat-media/apply_ocr_update.py ~/.openclaw/workspace-wech
 python3 integrations/wechat-media/apply_ocr_update.py ~/.openclaw/workspace-wechat --apply
 ```
 
-将 integrations 中新增的 test_*.py 放到对应的技能目录运行。更新后重启消息接入和网页服务。历史失败不会自动重放，恢复前须核实原图、识别记录和此前是否发生过日历写入。
+已安装单次识别版本的工作区可用同一命令更新缓存读取逻辑。将 integrations 中的 `test_*.py` 和 `layout_read_case.py` 放到对应的技能目录运行。更新后重启消息接入和网页服务。历史失败不会自动重放，恢复前须核实原图、识别记录和此前是否发生过日历写入。
 
 用 Node.js 22 在 Linux 下运行以下离线测试。
 
