@@ -509,8 +509,6 @@ function postprocessTerminalReason(job) {
     "image-tier-not-ready": "高清图片还没有就绪",
     "ocr-cache-empty": "图片文字识别结果还没有就绪",
     "waiting-media": "媒体文件还没有准备好",
-    "table-row-mapping-incomplete": "表格行内容没有完成识别",
-    "table-consensus-failed": "表格识别没有得到可靠结果",
     "calendar-child-timeout-outcome-unknown": "日历处理超时，写入结果需要核验",
     "calendar-receipt-missing": "日历写入回执缺失，结果需要核验",
     "online-rate-limit": "在线模型触发限流",
@@ -3791,10 +3789,7 @@ function terminalReplayInputVerified(job) {
 
 function terminalReplayErrorAllowed(error) {
   return !new Set([
-    "table-row-mapping-incomplete", "table-consensus-failed",
-    "table-ocr-table-in-prose", "generation-invalid-json",
-    "invalid-json", "schedule-row-mapping-incomplete",
-    "schedule-consensus-failed",
+    "generation-invalid-json", "invalid-json",
   ]).has(String(error || ""));
 }
 
@@ -4012,7 +4007,7 @@ function selectPostprocessJob(jobs, now, {
   // Give it a worker turn ahead of the quiet-period retry gate so continuous
   // new arrivals cannot starve a repair the user explicitly requested.
   const authorizedRepairs = ready.filter((job) =>
-    ["codex-receipt-authorized-replay-v1", "verified-plain-read-v1", "source-table-read-v1"].includes(job.repair_execution?.fix_id) &&
+    ["codex-receipt-authorized-replay-v1"].includes(job.repair_execution?.fix_id) &&
     repairPending(job)).sort(byCreation);
   if (authorizedRepairs.length) return {job: authorizedRepairs[0]};
   // In the single burst lane, reserve at most one turn every five minutes
@@ -5860,7 +5855,7 @@ async function handleRequest(req, res) {
         path.join(WORKSPACE_WECHAT, "skills/wechat-media/validate_repaired_ocr.py")
       ], {input: JSON.stringify({job, fix_id:input.fix_id}), encoding: "utf8", timeout: 10000,
           maxBuffer: 65536, env: process.env}));
-      if (job.status === "queued" && input.fix_id !== "verified-plain-read-v1") {
+      if (job.status === "queued") {
         if (input.fix_id !== "verified-middle-upgrade-v1") throw new Error("repair-job-not-terminal");
         refreshQueuedMedia(job, proof);
       } else grantRepair(job, input, proof);

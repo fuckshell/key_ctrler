@@ -777,20 +777,15 @@ async function loadMediaStatus() {
     const task = data.current_task || {};
     const stateLabel = task.state === "waiting" && task.label?.startsWith("等待下次重试") ? "等待下次重试" : { running: "正在处理", idle: "空闲", waiting: "等待处理", blocked: "等待修复" }[task.state] || "状态未知";
     const count = key => Math.max(0, Number(data[key]) || 0);
-    const mapping = count("retry_table_mapping");
     const stopped = count("retry_terminal");
-    const reason = [
-      mapping ? mapping + " 张图片的表格行列未对齐，已达到重试上限。" : "",
-      stopped > mapping ? (stopped - mapping) + " 项已停止自动重试，等待核查。" : "",
-    ].join(" ");
+    const reason = stopped ? stopped + " 项处理失败，等待后台修复或重新处理。" : "";
     box.innerHTML =
       '<div class="media-status-state ' + (task.state === "running" ? "is-running" : "") + '">' +
         '<span class="task-dot"></span>' + stateLabel + '</div>' +
       '<div class="media-status-grid">' +
         '<span>新任务 <b>' + count("new_backlog") + '</b></span>' +
         '<span>可重试 <b>' + count("retry_actionable") + '</b></span>' +
-        '<span>已停止自动重试 <b>' + stopped + '</b></span>' +
-        '<span>重试记录合计 <b>' + count("retry_backlog") + '</b></span>' +
+        '<span>待处理失败 <b>' + stopped + '</b></span>' +
       '</div>' +
       (reason ? '<div class="media-status-detail">' + reason + '</div>' : "") +
       '<div class="resource-usage">CPU ' + metric(data.cpu_percent) + '　 GPU ' + metric(data.gpu_percent) + '</div>';

@@ -115,7 +115,6 @@ function checkMemory(overrides, now, actionable, runnable) {
   assert.equal(counts.retryActionable, actionable);
   assert.equal(counts.retryTerminal, 1-actionable);
   assert.equal(counts.runnableBacklog, runnable);
-  assert.equal(counts.retryTableMapping, 0);
   return counts;
 }
 // Sleeping until backoff expires is distinct from being terminal.
@@ -134,17 +133,19 @@ checkMemory({...granted, event:{...memorySource, ts:2}}, 200, 0, 0);
 checkMemory({...granted, memory_repair:{...granted.memory_repair, attempts:1}}, 200, 0, 0);
 checkMemory({...granted, status:'retry', retry_exhausted:true}, 200, 0, 0);
 
-const terminalMapping = canonicalQueueCounts([], [{
-  status:'retry', retry_exhausted:true, attempts:2, last_error:'table-row-mapping-incomplete',
-  event:{media_kind:'image', media_message_key:'table-terminal'},
+const terminalJob = {
+  status:'retry', retry_exhausted:true, attempts:2, last_error:'provider-timeout',
+  event:{media_kind:'image', media_message_key:'terminal'},
+};
+const runningRepair = canonicalQueueCounts([], [{
+  ...terminalJob, status:'running', retry_exhausted:false, repair_previous_status:'retry',
 }]);
-assert.equal(terminalMapping.retryBacklog, 1);
-assert.equal(terminalMapping.retryActionable, 0);
-assert.equal(terminalMapping.retryTerminal, 1);
-assert.equal(terminalMapping.retryTableMapping, 1);
+assert.equal(runningRepair.retryTerminal, 0);
+assert.equal(runningRepair.runnableBacklog, 1);
+assert.equal(runningRepair.retryActionable, 1);
 const pseudoGrant = canonicalQueueCounts([], [{
   status:'retry', retry_exhausted:true, attempts:2,
-  last_error:'table-row-mapping-incomplete',
+  last_error:'provider-timeout',
   event:{media_kind:'image', media_message_key:'pseudo'},
   repair_execution:{pending:true},
 }]);
@@ -152,16 +153,45 @@ assert.equal(pseudoGrant.retryActionable, 0);
 assert.equal(pseudoGrant.retryTerminal, 1);
 const expiredGrant = canonicalQueueCounts([], [{
   status:'retry', retry_exhausted:true, attempts:2,
-  last_error:'table-row-mapping-incomplete',
+  last_error:'provider-timeout',
   event:{media_kind:'image', media_message_key:'expired'},
   repair_execution:{pending:true, attempts:0, attempts_before:2,
     fix_id:'verified-provider-retry-v1',
-    previous_error:'table-row-mapping-incomplete',
+    previous_error:'provider-timeout',
     proof:{ok:true, job_id:'expired', attempts:2,
-      last_error:'table-row-mapping-incomplete'}},
+      last_error:'provider-timeout'}},
   next_attempt_at_ms:Date.now()+86400000,
 }]);
 assert.equal(expiredGrant.retryActionable, 0);
 assert.equal(expiredGrant.retryTerminal, 1);
 assert.equal(expiredGrant.runnableBacklog, 0);
 console.log('people-memory backlog regression passed');
+
+// The combined backlog includes scheduled retries. The UI must never count
+// those a second time under exhausted tasks.
+const {test} = require('node:test');
+test('media panel separates scheduled retries from exhausted tasks', async () => {
+  const app = require('node:fs').readFileSync(require.resolve('./public/app.js'), 'utf8');
+  const box = {};
+  const queue = [{status:'queued', attempts:1, next_attempt_at_ms:200,
+    event:{media_kind:'image', media_message_key:'sleeping'}}];
+  const context = {
+    $: selector => selector === '#media-status-content' ? box : {},
+    api: async () => {
+      const counts = canonicalQueueCounts([], queue, 100);
+      return {at:100, retry_backlog:counts.retryBacklog,
+        retry_actionable:counts.retryActionable, retry_terminal:counts.retryTerminal};
+    },
+  };
+  require('node:vm').runInNewContext(app.slice(app.indexOf('async function loadMediaStatus'),
+    app.indexOf('function calendarText')), context);
+  await context.loadMediaStatus();
+  assert.match(box.innerHTML, /可重试 <b>1</);
+  assert.match(box.innerHTML, /待处理失败 <b>0</);
+  assert.doesNotMatch(box.innerHTML, /项处理失败/);
+  queue.push(terminalJob);
+  await context.loadMediaStatus();
+  assert.match(box.innerHTML, /可重试 <b>1</);
+  assert.match(box.innerHTML, /待处理失败 <b>1</);
+  assert.match(box.innerHTML, /1 项处理失败/);
+});

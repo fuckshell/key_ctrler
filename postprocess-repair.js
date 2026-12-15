@@ -104,14 +104,7 @@ function repairPending(job) {
   // proof fields as a current grant; it must never renew itself.
   // A Codex self-repair receipt is diagnostic evidence only.  It must never
   // reopen an exhausted message and execute the original postprocess again.
-  if (['source-table-read-v1','verified-plain-read-v1'].includes(grant.fix_id)) {
-    const proof = grant.proof;
-    return proof?.ok === true && proof.fix_id === grant.fix_id && proof.job_id === job.id &&
-      (grant.fix_id === 'source-table-read-v1' ? ['table-consensus-failed'] : ['schedule-row-mapping-incomplete','schedule-region-detection-failed']).includes(grant.previous_error) &&
-      proof.file_sha === job.event?.media_file_sha256 && proof.message_key === job.event?.media_message_key &&
-      Boolean(proof.read_receipt) && proof.original_result?.vision_calendar?.result?.reason === grant.previous_error;
-  }
-  if (!['completed-flash-ocr-v1', 'verified-middle-upgrade-v1', 'verified-provider-retry-v1', 'verified-middle-dispatch-v2', 'terminal-resolution-v1', 'verified-screen-fallback-v1', 'verified-merged-header-v1', 'verified-flash-cache-v1', 'verified-readonly-calendar-v1', 'verified-json-schema-preflight-v1', 'terminal-resolution-v2', 'codex-root-cause-repair-v2', 'codex-receipt-authorized-replay-v1', 'verified-source-ocr-v1', 'verified-provider-recovery-v1', 'verified-filehelper-media-recovery-v1', 'verified-filehelper-media-retry-v2'].includes(grant.fix_id)) return false;
+  if (!['completed-flash-ocr-v1', 'verified-middle-upgrade-v1', 'verified-provider-retry-v1', 'verified-middle-dispatch-v2', 'terminal-resolution-v1', 'verified-screen-fallback-v1', 'verified-flash-cache-v1', 'verified-readonly-calendar-v1', 'verified-json-schema-preflight-v1', 'terminal-resolution-v2', 'codex-root-cause-repair-v2', 'codex-receipt-authorized-replay-v1', 'verified-source-ocr-v1', 'verified-provider-recovery-v1', 'verified-filehelper-media-recovery-v1', 'verified-filehelper-media-retry-v2'].includes(grant.fix_id)) return false;
   const proof = grant.proof;
   return Boolean(proof?.ok === true && proof.job_id === job.id &&
     Number(proof.attempts) === grant.attempts_before &&
@@ -119,23 +112,6 @@ function repairPending(job) {
 }
 
 function grantRepair(job, request, proof, now = new Date().toISOString()) {
-
-  if (['source-table-read-v1','verified-plain-read-v1'].includes(request.fix_id)) {
-    if (!['queued','retry'].includes(job.status) || job.repair_execution || job.recovery_execution ||
-        !(request.fix_id === 'source-table-read-v1' ? ['table-consensus-failed'] : ['schedule-row-mapping-incomplete','schedule-region-detection-failed']).includes(job.last_error) ||
-        request.expected_error !== job.last_error || request.expected_attempts !== job.attempts ||
-        proof?.ok !== true || proof.job_id !== job.id || proof.fix_id !== request.fix_id ||
-        proof.file_sha !== job.event?.media_file_sha256 || proof.message_key !== job.event?.media_message_key ||
-        !proof.read_receipt || JSON.stringify(proof.original_result) !== JSON.stringify(job.result))
-      throw new Error('plain-read-replay-not-verified');
-    job.repair_execution = {fix_id:request.fix_id, granted_at:now, pending:true,
-      attempts:0, attempts_before:job.attempts, media_waits_before:Number(job.media_waits || 0),
-      previous_error:job.last_error, previous_exhausted:Boolean(job.retry_exhausted), proof};
-    job.status = 'queued';
-    job.updated_at = now;
-    job.next_attempt_at_ms = 0;
-    return job;
-  }
 
   if (request.fix_id === 'codex-receipt-authorized-replay-v1') {
     const crypto = require('node:crypto');
@@ -269,29 +245,34 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
   }
 
   if (request.fix_id === 'verified-source-ocr-v1') {
-    const old = job?.repair_execution;
-    if (job?.status !== 'retry' || job.attempts !== 2 || old?.pending !== false || old?.outcome !== 'retry' ||
-        proof?.ok !== true || proof.fix_id !== request.fix_id || proof.job_id !== job.id || proof.before_calendar !== true ||
+    const receipt = proof?.read_receipt;
+    const event = job?.event;
+    if (job?.status !== 'retry' || job.attempts !== 2 || job.retry_exhausted !== true ||
+        job.repair_execution || job.recovery_execution || job.repair_execution_history?.length ||
+        job.result?.calendar !== false || job.result?.pending !== true ||
+        job.result?.vision_calendar?.result?.ok !== false ||
+        job.result.vision_calendar.result.reason !== job.last_error ||
+        proof?.ok !== true || proof.fix_id !== request.fix_id || proof.job_id !== job.id ||
+        proof.before_calendar !== true || proof.event_patch ||
         request.expected_attempts !== job.attempts || request.expected_error !== job.last_error ||
         proof.attempts !== job.attempts || proof.last_error !== job.last_error ||
-        JSON.stringify(proof.original_event) !== JSON.stringify(job.event) ||
+        JSON.stringify(proof.original_event) !== JSON.stringify(event) ||
         JSON.stringify(proof.original_result) !== JSON.stringify(job.result) ||
-        JSON.stringify(proof.previous_execution) !== JSON.stringify(old) ||
         !/^[a-f0-9]{64}$/.test(proof.verified_ocr_sha256 || '') ||
-        !Array.isArray(proof.read_receipts) || proof.read_receipts.length !== 2 ||
-        (job.repair_execution_history || []).some(g=>g.fix_id===request.fix_id))
+        !/^[a-f0-9]{64}$/.test(proof.file_sha || '') ||
+        !/^[a-f0-9]{64}$/.test(receipt?.sha256 || '') ||
+        !receipt.path || !proof.path || proof.path !== event?.media_canonical_file ||
+        proof.file_sha !== event.media_file_sha256 || proof.file_sha !== event.media_middle_sha256 ||
+        !proof.message_key || proof.message_key !== event.media_message_key ||
+        job.result.vision_calendar.result.message_key !== proof.message_key ||
+        job.result.vision_calendar.result.sha !== proof.file_sha.slice(0, 12))
       throw new Error('source-ocr-recovery-not-verified');
-    const fs=require('node:fs'), crypto=require('node:crypto');
-    const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-    if (sha(proof.path) !== proof.file_sha || proof.read_receipts.some(r=>sha(r.path)!==r.sha256))
+    const fs = require('node:fs'), crypto = require('node:crypto');
+    const sha = p => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+    if (sha(proof.path) !== proof.file_sha || sha(receipt.path) !== receipt.sha256)
       throw new Error('source-ocr-evidence-changed');
-    if (proof.event_patch) validateMediaPatch(job,proof);
-    else if (proof.file_sha !== job.event.media_file_sha256 || proof.message_key !== job.event.media_message_key)
-      throw new Error('source-ocr-identity-changed');
-    job.repair_execution_history=[...(job.repair_execution_history || []),old];
     job.repair_execution={fix_id:request.fix_id,granted_at:now,pending:true,attempts:0,
       attempts_before:job.attempts,previous_error:job.last_error,previous_exhausted:Boolean(job.retry_exhausted),proof};
-    if (proof.event_patch) job.event={...job.event,...proof.event_patch};
     job.status='queued'; job.updated_at=now; job.next_attempt_at_ms=0;
     return job;
   }
@@ -370,7 +351,7 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
         proof.previous_execution_started_at !== old?.started_at && !(proof.previous_execution_started_at == null && !old) ||
         request.expected_attempts !== job.attempts || request.expected_error !== job.last_error ||
         proof.attempts !== job.attempts || proof.last_error !== job.last_error ||
-        proof.source_sha256 !== '29c09a20a13f018a6137ea247a913c5501d05195d2adb8b625be4cdd9e8474cf' ||
+        proof.source_sha256 !== 'a1d222f4f8b5f855b04452cb8b2cefbd750bceee705795d28b25ebf58bbf7f42' ||
         !/^[a-f0-9]{64}$/.test(proof.cache_sha256 || '') ||
         proof.file_sha !== job.event?.media_file_sha256 || proof.message_key !== job.event?.media_message_key ||
         JSON.stringify(proof.original_event) !== JSON.stringify(job.event) ||
@@ -380,31 +361,6 @@ function grantRepair(job, request, proof, now = new Date().toISOString()) {
     if (old) job.repair_execution_history = [...(job.repair_execution_history || []), old];
     job.repair_execution = {fix_id: request.fix_id, granted_at: now, pending: true, attempts: 0,
       attempts_before: job.attempts, previous_error: job.last_error,
-      previous_exhausted: Boolean(job.retry_exhausted), proof};
-    job.status = 'queued'; job.updated_at = now; job.next_attempt_at_ms = 0;
-    return job;
-  }
-  if (request.fix_id === 'verified-merged-header-v1') {
-    const old = job?.repair_execution;
-    if (job?.status !== 'retry' || job.last_error !== 'table-row-mapping-incomplete' ||
-        old?.fix_id !== 'verified-middle-upgrade-v1' || old.pending !== false || old.outcome !== 'retry' ||
-        !old.started_at || old.started_at !== job.started_at ||
-        old.attempts !== repairPriorityYields(old) + 1 ||
-        old.attempts_before !== job.attempts || proof?.before_calendar !== true ||
-        proof?.ok !== true || proof.fix_id !== request.fix_id || proof.job_id !== job.id ||
-        proof.previous_execution_started_at !== old.started_at ||
-        request.expected_attempts !== job.attempts || request.expected_error !== job.last_error ||
-        proof.attempts !== job.attempts || proof.last_error !== job.last_error ||
-        proof.source_sha256 !== 'fdb4e52d3ebf4a0975e7785adffe8862014659e01df94779dac13c46383e82af' ||
-        proof.file_sha !== job.event?.media_file_sha256 || proof.file_sha !== old.proof?.file_sha ||
-        proof.message_key !== job.event?.media_message_key ||
-        JSON.stringify(proof.original_event) !== JSON.stringify(job.event) ||
-        JSON.stringify(proof.original_result) !== JSON.stringify(job.result) ||
-        (job.repair_execution_history || []).some(g => g.fix_id === request.fix_id))
-      throw new Error('merged-header-repair-not-verified');
-    job.repair_execution_history = [...(job.repair_execution_history || []), old];
-    job.repair_execution = {fix_id: request.fix_id, granted_at: now, pending: true,
-      attempts: 0, attempts_before: job.attempts, previous_error: job.last_error,
       previous_exhausted: Boolean(job.retry_exhausted), proof};
     job.status = 'queued'; job.updated_at = now; job.next_attempt_at_ms = 0;
     return job;
@@ -510,7 +466,7 @@ const PROVIDER_RETRY_REASONS = new Set([
   'online-calendar-failed', 'online-clarification-suppressed',
   'online-rate-limit', 'online-auth', 'online-spend-cap',
   'calendar-receipt-missing', 'timeout', 'triage-providers-failed',
-  'ocr-cache-empty', 'schedule-row-mapping-incomplete',
+  'ocr-cache-empty',
   'temporary-new-messages-pending', 'retry-limit-reached',
   'stale-retry-abandoned-by-retry-cap:backlog-quarantined',
 ]);

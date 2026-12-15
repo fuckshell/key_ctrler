@@ -285,19 +285,13 @@ function queueIdentityKeys(row) {
 
 function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs(), now = Date.now()) {
   const counts = { new: 0, retry: 0, success: 0 };
-  const retryKinds = { actionable: 0, terminal: 0, tableMapping: 0 };
+  const retryKinds = { actionable: 0, terminal: 0 };
   const claimedMedia = new Map();
   let runningPostprocess = null;
   let runnable = 0;
-  const incrementRetryKind = (kind, job) => {
-    retryKinds[kind] += 1;
-    if (kind === "terminal" && String(job?.last_error || "") === "table-row-mapping-incomplete") {
-      retryKinds.tableMapping += 1;
-    }
-  };
   for (const job of postprocessJobs) {
     if (!isMediaPostprocessJob(job)) continue;
-    const shared = { state: null, retryKind: null, lastError: null };
+    const shared = { state: null, retryKind: null };
     for (const key of queueIdentityKeys(job)) {
       if (!claimedMedia.has(key)) claimedMedia.set(key, []);
       claimedMedia.get(key).push(shared);
@@ -316,7 +310,6 @@ function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()
     const memoryRepair = memoryPending && memoryRepairPending(job);
     const memoryEligible = memoryRunning || memoryRepair ||
       (memoryPending && memoryStatus === "queued" && memoryLifetimeAttempts(job) < POSTPROCESS_MAX_ATTEMPTS);
-    shared.lastError = String(job.last_error || "");
     const postprocessRetry = status === "retry" || job.repair_previous_status === "retry" ||
       job.retry_exhausted === true || (Number(job.attempts || 0) > 0 && status === "queued");
     // Completion of calendar processing does not complete people memory.
@@ -337,10 +330,11 @@ function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()
       counts.success += 1;
     } else if (postprocessRetry) {
       shared.state = "retry";
-      const actionable = canRunPostprocess(job);
+      // A repair in progress has consumed its grant, but has not failed.
+      const actionable = status === "running" || canRunPostprocess(job);
       shared.retryKind = actionable ? "actionable" : "terminal";
       counts.retry += 1;
-      incrementRetryKind(shared.retryKind, job);
+      retryKinds[shared.retryKind] += 1;
     } else if (status === "queued" || status === "running") {
       shared.state = "new";
       counts.new += 1;
@@ -368,15 +362,12 @@ function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()
           counts[current.state] -= 1;
           if (current.state === "retry" && current.retryKind) {
             retryKinds[current.retryKind] -= 1;
-            if (current.retryKind === "terminal" &&
-                String(current.lastError || "") === "table-row-mapping-incomplete") retryKinds.tableMapping -= 1;
           }
         }
         counts[businessStatus] += 1;
         current.state = businessStatus;
         current.retryKind = businessStatus === "retry" ? "terminal" : null;
-        current.lastError = String(row.vision_last_error || row.last_error || "");
-        if (businessStatus === "retry") incrementRetryKind("terminal", {last_error: current.lastError});
+        if (businessStatus === "retry") retryKinds.terminal += 1;
       }
       continue;
     }
@@ -395,7 +386,6 @@ function canonicalQueueCounts(mediaRows, postprocessJobs = readPostprocessJobs()
   Object.defineProperties(result, {
     retryActionable: { value: retryKinds.actionable, enumerable: false },
     retryTerminal: { value: retryKinds.terminal, enumerable: false },
-    retryTableMapping: { value: retryKinds.tableMapping, enumerable: false },
   });
   return result;
 }
@@ -458,7 +448,6 @@ function mediaQueueStatus() {
   const runnableBacklog = Number(canonical.runnableBacklog || 0);
   const retryActionable = Number(canonical.retryActionable || 0);
   const retryTerminal = Number(canonical.retryTerminal || 0);
-  const retryTableMapping = Number(canonical.retryTableMapping || 0);
   const businessCounts = {
     new: canonical.newBacklog,
     retry: canonical.retryBacklog,
@@ -498,7 +487,6 @@ function mediaQueueStatus() {
     retry_backlog: retryBacklog,
     retry_actionable: retryActionable,
     retry_terminal: retryTerminal,
-    retry_table_mapping: retryTableMapping,
     cpu_percent: cpuPercent,
     cpu_scope: "wsl",
     gpu_percent: gpuPercent,

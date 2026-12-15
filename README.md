@@ -4,7 +4,16 @@
 
 按 [.env.example](.env.example) 为对应服务设置环境变量。消息接入和网页服务都需要 OPENCLAW_GATEWAY_TOKEN，网页还需要单独设置 WECHAT_DASHBOARD_PASSWORD。将凭据保存在私有服务配置中。可用 XWECHAT_FILE_ROOTS 指定本机文件目录，用 WECHAT_OWNER_LABEL 和 WECHAT_AT_ME_NAMES 设置称呼及别名。
 
-[integrations](integrations) 收录外部 OpenClaw 技能的增量补丁和离线测试。日历补丁适用于已关闭本地初筛的 wechat-calendar 目录，媒体补丁在含 skills 的工作区根目录应用。先在相应目录运行 git apply --check 再应用。测试放在对应技能目录下运行。若媒体脚本内容与补丁基线不同，需核对凭证校验器和调度器绑定的脚本摘要，不能直接放宽重试授权。
+[integrations](integrations) 收录外部 OpenClaw 技能的补丁和离线测试。日历补丁适用于已关闭本地初筛的 wechat-calendar 目录。图片识别、缓存、定时修复与日历交接统一保留可读原文，允许不规则表格和短通知。日历代理核对已有事项后决定是否写入。
+
+在 Linux 下用以下命令检查媒体更新。将最后一个参数替换为包含 skills 的工作区根目录。确认基线匹配后用第二条命令应用。更新脚本在本地替换旧校验函数，校对识别模块的摘要，并用 git apply 原子应用这组变更。无需单独应用模板。源码有本地改动时先核对差异。
+
+```sh
+python3 integrations/wechat-media/apply_ocr_update.py ~/.openclaw/workspace-wechat
+python3 integrations/wechat-media/apply_ocr_update.py ~/.openclaw/workspace-wechat --apply
+```
+
+将 integrations 中新增的 test_*.py 放到对应的技能目录运行。更新后重启消息接入和网页服务。历史失败不会自动重放，恢复前须核实原图、识别记录和此前是否发生过日历写入。
 
 用 Node.js 22 在 Linux 下运行以下离线测试。
 

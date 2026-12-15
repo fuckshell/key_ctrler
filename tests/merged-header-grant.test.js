@@ -14,19 +14,18 @@ function fixture() {
     original_event:structuredClone(job.event),original_result:structuredClone(job.result)};
   return {job,request,proof};
 }
-test('one version-pinned repair preserves lifetime attempts and old execution',()=>{
-  const {job,request,proof}=fixture(); const old=structuredClone(job.repair_execution);
-  grantRepair(job,request,proof);assert.equal(job.attempts,2);
-  assert.deepEqual(job.repair_execution_history,[old]);assert.equal(repairPending(job),true);
-  assert.throws(()=>grantRepair(job,request,proof));
-});
-test('changed sources, outcome, error, result, code or prior use cannot renew repair',()=>{
-  for(const mutate of [j=>j.job.event.media_file_sha256='b'.repeat(64),
-    j=>j.job.repair_execution.outcome='unknown',j=>j.job.last_error='timeout',
-    j=>j.job.result.calendar={ok:true},j=>j.proof.source_sha256='b'.repeat(64),
-    j=>j.job.repair_execution_history=[{fix_id:j.request.fix_id}],
-    j=>j.job.repair_execution.attempts=3,j=>j.proof.before_calendar=false]) {
-    const data=fixture();mutate(data);assert.throws(()=>grantRepair(data.job,data.request,data.proof));
+test('retired table-specific requests cannot grant or resume an execution',()=>{
+  for (const fix_id of ['verified-merged-header-v1', 'source-table-read-v1', 'verified-plain-read-v1']) {
+    const {job,request,proof}=fixture();
+    request.fix_id=proof.fix_id=fix_id;
+    const original=structuredClone(job);
+    assert.throws(()=>grantRepair(job,request,proof));
+    assert.deepEqual(job,original);
+    delete job.repair_execution;
+    assert.throws(()=>grantRepair(job,request,proof), /repair-not-verified/);
+    job.repair_execution={fix_id,pending:true,attempts:0,attempts_before:2,
+      previous_error:job.last_error,proof};
+    assert.equal(repairPending(job),false);
   }
 });
 function cacheFixture() {
@@ -35,7 +34,7 @@ function cacheFixture() {
   job.repair_execution.priority_yield_history=[];
   request.fix_id='verified-flash-cache-v1';request.expected_error=job.last_error;
   Object.assign(proof,{fix_id:request.fix_id,last_error:job.last_error,cache_sha256:'c'.repeat(64),
-    source_sha256:'29c09a20a13f018a6137ea247a913c5501d05195d2adb8b625be4cdd9e8474cf'});
+    source_sha256:'a1d222f4f8b5f855b04452cb8b2cefbd750bceee705795d28b25ebf58bbf7f42'});
   return data;
 }
 test('verified new Flash cache authorizes once, preserving historical attempts',()=>{
